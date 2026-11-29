@@ -2,7 +2,7 @@
 // @name         邀请助手
 // @name:en      Guild Invite Assistant
 // @namespace    https://github.com/LaYuDr/mwi-guild-invite-tracker
-// @version      0.6.4
+// @version      0.6.5
 // @updateURL    https://github.com/LaYuDr/mwi-guild-invite-tracker/releases/latest/download/mwi-guild-invite-tracker.user.js
 // @downloadURL  https://github.com/LaYuDr/mwi-guild-invite-tracker/releases/latest/download/mwi-guild-invite-tracker.user.js
 // @description  银河奶牛邀请助手：保存人物资料、公会状态和邀请结果，整理本地招募记录。
@@ -503,7 +503,7 @@
     return { dispose, report, client };
   }
   if (typeof module !== "undefined" && module.exports) module.exports = { createUsageClient, boot };
-  try { boot({"pluginId":"mwi_invite","name":"邀请助手","version":"0.6.4","endpoint":"https://ukpyedhl.cn-hk1.rainapp.top","development":false,"defaultEnabled":true,"reportOptOut":true}, {getValue: typeof GM_getValue === "function" ? GM_getValue : null,
+  try { boot({"pluginId":"mwi_invite","name":"邀请助手","version":"0.6.5","endpoint":"https://ukpyedhl.cn-hk1.rainapp.top","development":false,"defaultEnabled":true,"reportOptOut":true}, {getValue: typeof GM_getValue === "function" ? GM_getValue : null,
 setValue: typeof GM_setValue === "function" ? GM_setValue : null,
 listen: typeof GM_addValueChangeListener === "function" ? GM_addValueChangeListener : null,
 unlisten: typeof GM_removeValueChangeListener === "function" ? GM_removeValueChangeListener : null,
@@ -7215,6 +7215,101 @@ request: typeof GM_xmlhttpRequest === "function" ? GM_xmlhttpRequest : null}); }
 
   app.panelShell = Object.freeze({ createPanel });
 })(globalThis);
+
+// ---- src/ui/planner-sidebar-link.js ----
+// Keep this module identical across the assistants so each script can run independently.
+(function () {
+  "use strict";
+
+  if (
+    typeof window === "undefined" ||
+    window.top !== window.self ||
+    !/^(?:(?:www|test)\.)?milkywayidle(?:cn)?\.com$/i.test(window.location?.hostname ?? "")
+  )
+    return;
+
+  const ownerAttribute = "data-layu-planner-sidebar-owner";
+  const linkAttribute = "data-layu-planner-sidebar-link";
+  const sidebarSelector = '[class*="NavigationBar_minorNavigationLinks__"]';
+  const rowPrefix = "NavigationBar_minorNavigationLink__";
+  const plannerUrl = "https://layu.love/";
+
+  function start() {
+    const root = document.documentElement;
+    // The DOM is shared even when the userscript manager gives each script its own sandbox.
+    if (root.hasAttribute(ownerAttribute)) return;
+    root.setAttribute(ownerAttribute, "");
+
+    let sidebar;
+    const entries = ["labyrinth", "simulator"].map((route) => {
+      const link = document.createElement("a");
+      link.setAttribute(linkAttribute, route);
+      link.href = `${plannerUrl}#${route}`;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.style.cssText = "color:#ffadc9;text-decoration:none;overflow-wrap:anywhere";
+      return link;
+    });
+    const [labyrinth, simulator] = entries;
+
+    function localize() {
+      let savedLocale;
+      try {
+        savedLocale = window.localStorage.getItem("i18nextLng");
+      } catch {
+        // The browser may block access to local storage.
+      }
+      const locale = savedLocale || window.navigator.language || root.lang || "en";
+      const [hint, ...names] = /^zh-(?:tw|hk|mo|hant)(?:-|$)/i.test(locale)
+        ? ["在新分頁開啟", "迷宮配裝優化 LAYU", "超級戰鬥模擬器 LAYU"]
+        : /^zh(?:-|$)/i.test(locale)
+          ? ["在新标签页打开", "迷宫配装优化 LAYU", "超级战斗模拟器 LAYU"]
+          : ["opens in a new tab", "Labyrinth Gear Optimizer LAYU", "Super Combat Simulator LAYU"];
+      entries.forEach((link, index) => {
+        const name = names[index];
+        if (link.textContent === name) return;
+        link.textContent = name;
+        link.setAttribute("aria-label", `${name} (${hint})`);
+      });
+    }
+
+    const localeObserver = new MutationObserver(localize);
+
+    function mount() {
+      const nextSidebar = sidebar?.isConnected ? sidebar : document.querySelector(sidebarSelector);
+      if (nextSidebar !== sidebar) {
+        localeObserver.disconnect();
+        if (nextSidebar) localeObserver.observe(nextSidebar, { characterData: true, childList: true, subtree: true });
+        sidebar = nextSidebar;
+      }
+      if (!sidebar) return;
+
+      for (const row of sidebar.children) {
+        if (row.hasAttribute(linkAttribute)) continue;
+        const rowClass = [...row.classList].find((name) => name.startsWith(rowPrefix));
+        if (!rowClass) continue;
+
+        localize();
+        for (const link of entries) {
+          if (link.className !== rowClass) link.className = rowClass;
+        }
+        // Third-party tools may prepend their own rows after this module starts.
+        if (sidebar.firstElementChild !== labyrinth) sidebar.prepend(labyrinth);
+        if (labyrinth.nextElementSibling !== simulator) labyrinth.after(simulator);
+        return;
+      }
+    }
+
+    const sidebarObserver = new MutationObserver((records) => {
+      if (!sidebar?.isConnected || records.some((record) => record.target === sidebar)) mount();
+    });
+    sidebarObserver.observe(root, { childList: true, subtree: true });
+    mount();
+  }
+
+  if (document.documentElement) start();
+  else document.addEventListener("DOMContentLoaded", start, { once: true });
+})();
 
 // ---- src/userscript.js ----
 (function startUserscript(root) {
