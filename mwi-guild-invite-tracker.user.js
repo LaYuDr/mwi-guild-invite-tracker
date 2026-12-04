@@ -2,7 +2,7 @@
 // @name         邀请助手
 // @name:en      Guild Invite Assistant
 // @namespace    https://github.com/LaYuDr/mwi-guild-invite-tracker
-// @version      0.6.7
+// @version      0.6.8
 // @updateURL    https://github.com/LaYuDr/mwi-guild-invite-tracker/releases/latest/download/mwi-guild-invite-tracker.user.js
 // @downloadURL  https://github.com/LaYuDr/mwi-guild-invite-tracker/releases/latest/download/mwi-guild-invite-tracker.user.js
 // @description  银河奶牛邀请助手：保存人物资料、公会状态和邀请结果，整理本地招募记录。
@@ -504,7 +504,7 @@
     return { dispose, report, client };
   }
   if (typeof module !== "undefined" && module.exports) module.exports = { createUsageClient, boot };
-  try { boot({"pluginId":"mwi_invite","name":"邀请助手","version":"0.6.7","endpoint":"https://ukpyedhl.cn-hk1.rainapp.top","development":false,"defaultEnabled":true,"reportOptOut":true}, {getValue: typeof GM_getValue === "function" ? GM_getValue : null,
+  try { boot({"pluginId":"mwi_invite","name":"邀请助手","version":"0.6.8","endpoint":"https://ukpyedhl.cn-hk1.rainapp.top","development":false,"defaultEnabled":true,"reportOptOut":true}, {getValue: typeof GM_getValue === "function" ? GM_getValue : null,
 setValue: typeof GM_setValue === "function" ? GM_setValue : null,
 listen: typeof GM_addValueChangeListener === "function" ? GM_addValueChangeListener : null,
 unlisten: typeof GM_removeValueChangeListener === "function" ? GM_removeValueChangeListener : null,
@@ -8590,6 +8590,7 @@ request: typeof GM_xmlhttpRequest === "function" ? GM_xmlhttpRequest : null}); }
 
 // ---- src/ui/planner-sidebar-link.js ----
 // Keep this module identical across the assistants so each script can run independently.
+/* global GM_setClipboard */
 (function () {
   "use strict";
 
@@ -8781,7 +8782,7 @@ request: typeof GM_xmlhttpRequest === "function" ? GM_xmlhttpRequest : null}); }
           target.searchParams.delete("mwi_clip");
           link.href = target.href;
         }
-      }, 1000);
+      }, 5000);
     }
     return copied;
   }
