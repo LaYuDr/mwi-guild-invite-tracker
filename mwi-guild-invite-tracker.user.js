@@ -2,7 +2,7 @@
 // @name         邀请助手
 // @name:en      Guild Invite Assistant
 // @namespace    https://github.com/LaYuDr/mwi-guild-invite-tracker
-// @version      0.6.10
+// @version      0.6.11
 // @updateURL    https://github.com/LaYuDr/mwi-guild-invite-tracker/releases/latest/download/mwi-guild-invite-tracker.user.js
 // @downloadURL  https://github.com/LaYuDr/mwi-guild-invite-tracker/releases/latest/download/mwi-guild-invite-tracker.user.js
 // @description  银河奶牛邀请助手：保存人物资料、公会状态和邀请结果，整理本地招募记录。
@@ -288,12 +288,19 @@
 
   function unqueriedPlayers(players, identity = null, query = "") {
     const needle = normalizeName(query);
-    return (players || []).filter((player) => !player.lastViewedAt && !player.profileNotFoundAt &&
+    const selfName = identity?.characterName ? normalizeName(identity.characterName) : "";
+    const filtered = (players || []).filter((player) => !player.lastViewedAt && !player.profileNotFoundAt &&
       !(identity?.characterId != null && player.characterId === identity.characterId) &&
-      !(identity?.characterName && player.normalizedName === normalizeName(identity.characterName)) &&
-      (!needle || player.normalizedName.includes(needle)))
-      .sort((a, b) => Number(Boolean(b.systemAnnouncementSeenAt)) - Number(Boolean(a.systemAnnouncementSeenAt)) ||
-        (Date.parse(a.firstSeenAt) - Date.parse(b.firstSeenAt)) || a.currentName.localeCompare(b.currentName));
+      !(selfName && player.normalizedName === selfName) &&
+      (!needle || player.normalizedName.includes(needle)));
+    return filtered
+      .map((player) => ({
+        player,
+        priority: player.systemAnnouncementSeenAt ? 1 : 0,
+        firstSeenMs: Date.parse(player.firstSeenAt)
+      }))
+      .sort((a, b) => (b.priority - a.priority) || (a.firstSeenMs - b.firstSeenMs) || a.player.currentName.localeCompare(b.player.currentName))
+      .map((item) => item.player);
   }
 
   function playerFromInvite(name, attemptedAt) {
@@ -414,9 +421,11 @@
   }
 
   function canonicalList(value) {
-    return Array.isArray(value)
-      ? [...value].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
-      : null;
+    if (!Array.isArray(value)) return null;
+    return value
+      .map((item) => [JSON.stringify(item), item])
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map((pair) => pair[1]);
   }
 
   function positiveDelta(previous, current) {
@@ -498,7 +507,9 @@
   function buildEngagementBase(entries) {
     const confirmed = (entries || [])
       .filter((entry) => entry.noGuildConfirmedAtCapture === true)
-      .sort((a, b) => Date.parse(a.capturedAt || 0) - Date.parse(b.capturedAt || 0));
+      .map((entry) => ({ entry, time: Date.parse(entry.capturedAt || 0) }))
+      .sort((a, b) => a.time - b.time)
+      .map((item) => item.entry);
     const evidence = [];
     let comparisonCount = 0;
     const series = new Map();
@@ -510,7 +521,11 @@
       evidence.push(...result.evidence);
       series.set(key, entry);
     }
-    evidence.sort((a, b) => Date.parse(b.at || 0) - Date.parse(a.at || 0));
+    if (evidence.length > 1) {
+      const timed = evidence.map((item) => ({ item, time: Date.parse(item.at || 0) }));
+      timed.sort((a, b) => b.time - a.time);
+      for (let i = 0; i < timed.length; i += 1) evidence[i] = timed[i].item;
+    }
     return { entries: confirmed, evidence, comparisonCount };
   }
 
@@ -554,7 +569,11 @@
       }
     }
     for (const [playerKey, events] of observationLists) {
-      events.sort((a, b) => Date.parse(b.viewedAt || 0) - Date.parse(a.viewedAt || 0));
+      if (events.length > 1) {
+        const timed = events.map((event) => ({ event, time: Date.parse(event.viewedAt || 0) }));
+        timed.sort((a, b) => b.time - a.time);
+        for (let i = 0; i < timed.length; i += 1) events[i] = timed[i].event;
+      }
       const latest = events[0];
       observations.set(playerKey, latest);
       const totalLevel = nullableNumber(events.find((event) =>
@@ -612,7 +631,12 @@
     return cache.get(records);
   }
 
+  const mergedHistoryCache = new WeakMap();
+  const recruitmentMemoCache = new WeakMap();
+
   function mergeHistoryMaps(observations, entries) {
+    let byEntries = mergedHistoryCache.get(observations);
+    if (byEntries?.has(entries)) return byEntries.get(entries);
     const categories = new Map(observations.categories);
     for (const [key, values] of entries.categories) {
       categories.set(key, new Set([...(categories.get(key) || []), ...values]));
@@ -625,7 +649,13 @@
       for (const [category, value] of values) combined.set(category, Math.min(combined.get(category) ?? Infinity, value));
       categoryRanks.set(key, combined);
     }
-    return { categories, ranks, categoryRanks };
+    const merged = { categories, ranks, categoryRanks };
+    if (!byEntries) {
+      byEntries = new WeakMap();
+      mergedHistoryCache.set(observations, byEntries);
+    }
+    byEntries.set(entries, merged);
+    return merged;
   }
 
   // Arrays and records are immutable snapshots. Replacing one store must not
@@ -646,13 +676,38 @@
     };
     for (const player of source.players || []) {
       const social = player.socialSnapshot;
+      if (!social) continue;
       const metricObservation = observations.observationLists.get(player.playerKey)?.find((event) =>
         nullableNumber(event.progressSnapshot?.metrics?.totalLevel) !== null);
-      if (social && (!metricObservation || Date.parse(social.observedAt) >= Date.parse(metricObservation.viewedAt))) {
+      if (!metricObservation || Date.parse(social.observedAt) >= Date.parse(metricObservation.viewedAt)) {
         index.totalLevels.set(player.playerKey, social.totalLevel);
       }
     }
-    index.recruitment = new Map((source.players || []).map((player) => [player.playerKey, recruitmentEvidence(player, index)]));
+    const players = source.players || [];
+    const memo = new Map();
+    recruitmentMemoCache.set(index, memo);
+    Object.defineProperty(index, "recruitment", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        const map = new Map();
+        for (const player of players) {
+          let evidence = memo.get(player.playerKey);
+          if (!evidence) {
+            evidence = recruitmentEvidence(player, index);
+            memo.set(player.playerKey, evidence);
+          }
+          map.set(player.playerKey, evidence);
+        }
+        Object.defineProperty(index, "recruitment", {
+          value: map,
+          enumerable: true,
+          configurable: true,
+          writable: true
+        });
+        return map;
+      }
+    });
     dataIndexCache.set(source, index);
     return index;
   }
@@ -751,7 +806,10 @@
     for (const entry of entries) addRecentRank(ranks, entry, entry.capturedAt);
     const growth = [];
     const series = new Map();
-    for (const entry of [...entries].sort((a, b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt))) {
+    const sorted = entries
+      .map((entry) => ({ entry, time: Date.parse(entry.capturedAt) }))
+      .sort((a, b) => a.time - b.time);
+    for (const { entry } of sorted) {
       if (leaderboardExperienceValue(entry) === null) continue;
       const key = leaderboardSeriesKey(entry);
       const before = series.get(key);
@@ -780,14 +838,47 @@
     };
   }
 
+  function recruitmentFor(player, index) {
+    if (!player || !index) return recruitmentEvidence(player, index);
+    const memo = recruitmentMemoCache.get(index);
+    if (memo) {
+      let evidence = memo.get(player.playerKey);
+      if (!evidence) {
+        evidence = recruitmentEvidence(player, index);
+        memo.set(player.playerKey, evidence);
+      }
+      return evidence;
+    }
+    return index.recruitment?.get(player.playerKey) || recruitmentEvidence(player, index);
+  }
+
+  function normalizeRankType(value) {
+    const key = String(value || "").split("/").pop().toLowerCase();
+    if (key === "ironcow") return "ironman";
+    if (key === "steam_ironcow") return "steam_ironman";
+    return key;
+  }
+
+  function hasActiveRecruitmentFilter(options) {
+    if (!options) return false;
+    return Boolean(
+      Number(options.growthDays) ||
+      Number(options.guildDays) ||
+      (options.followup && options.followup !== "all") ||
+      (options.skill && options.skill !== "all") ||
+      (options.maxRank !== undefined && options.maxRank !== "")
+    );
+  }
+
   function recruitmentMatch(player, options, index, now = Date.now()) {
-    const evidence = index.recruitment?.get(player.playerKey) || recruitmentEvidence(player, index);
     const reasons = [];
     for (const key of ["minSkillLevel", "maxRank"]) {
       if (key === "minSkillLevel" && (!options?.skill || options.skill === "all")) continue;
       const value = options?.[key];
       if (value !== undefined && value !== "" && (!Number.isInteger(Number(value)) || Number(value) < 1)) return { matches: false, reasons };
     }
+    if (!hasActiveRecruitmentFilter(options)) return { matches: true, reasons };
+    const evidence = recruitmentFor(player, index);
     const day = 24 * 60 * 60 * 1000;
     const growthDays = Number(options?.growthDays) || 0;
     const guildDays = Number(options?.guildDays) || 0;
@@ -815,9 +906,10 @@
     }
     const maximum = Number(options?.maxRank) || 0;
     if (maximum) {
+      const expectedType = options.rankType && options.rankType !== "all" ? normalizeRankType(options.rankType) : "";
       const rank = evidence.ranks.filter((item) => (
         (!options.category || options.category === "all" || item.category === options.category) &&
-        (!options.rankType || options.rankType === "all" || item.type === options.rankType) && item.rank <= maximum
+        (!expectedType || normalizeRankType(item.type) === expectedType) && item.rank <= maximum
       )).sort((a, b) => a.rank - b.rank)[0];
       if (!rank) return { matches: false, reasons };
       reasons.push({ kind: "rank", ...rank });
@@ -866,62 +958,75 @@
       leaderboardEntries: leaderboardEntries || []
     });
     const cutoff = days ? now - days * 24 * 60 * 60 * 1000 : 0;
-    return (players || [])
-      .filter((player) => {
-        const haystack = [player.currentName, ...(player.nameAliases || [])].map(normalizeName);
-        if (query && !haystack.some((name) => name.includes(query))) return false;
+    const filterStatus = Boolean(status && status !== "all");
+    const filterGuild = Boolean(guildState && guildState !== "all");
+    const filterInvite = Boolean(inviteOutcome && inviteOutcome !== "all");
+    const filterActivity = Boolean(activityState && activityState !== "all");
+    const filterEngagement = Boolean(engagementState && engagementState !== "all");
+    const filterCategory = Boolean(category && category !== "all");
+    const filterRecruitment = hasActiveRecruitmentFilter(options);
+    const filtered = (players || []).filter((player) => {
+      if (query) {
+        const currentMatch = (player.normalizedName || normalizeName(player.currentName)).includes(query);
+        if (!currentMatch && !(player.nameAliases || []).some((alias) => normalizeName(alias).includes(query))) return false;
+      }
+      if (filterStatus || filterInvite) {
         const invite = index.invites.get(player.playerKey);
-        if (status && status !== "all" && playerStatus(player, invite) !== status) return false;
-        if (guildState && guildState !== "all" && player.latestGuild?.state !== guildState) return false;
+        if (filterStatus && playerStatus(player, invite) !== status) return false;
         if (inviteOutcome === "never_submitted") {
           if (index.inviteLists.get(player.playerKey)?.length) return false;
-        } else if (inviteOutcome && inviteOutcome !== "all" && invite?.outcome !== inviteOutcome) return false;
-        const playerObservations = index.observationLists.get(player.playerKey) || [];
-        if (options?.excludeIronCow && isIronCowPlayer(player, index)) return false;
-        const latestActivityState = activityStateForObservation(playerObservations[0]);
-        if (activityState && activityState !== "all" && latestActivityState !== activityState) return false;
-        const assessment = engagementAssessment(player, playerObservations, leaderboardEntries, now, { dataIndex: index });
-        if (engagementState === "playing") {
-          const recentlyObserved = playerObservations.some((event) => {
-            const age = now - Date.parse(event.viewedAt);
-            return age >= 0 && age <= app.config.engagementWindowMs && observationIndicatesOnline(event);
-          });
-          const recentlyInferred = assessment.state === "online" && assessment.evidence.some((item) => {
-            const age = now - Date.parse(item.at);
-            return age >= 0 && age <= app.config.engagementWindowMs;
-          });
-          if (!recentlyObserved && !recentlyInferred && socialActivityState(player, now, playerObservations[0]) !== "online") return false;
-        } else if (engagementState && engagementState !== "all" && assessment.state !== engagementState) return false;
-        if (
-          category && category !== "all" &&
-          !index.categories.get(player.playerKey)?.has(category)
-        ) return false;
-        if (cutoff) {
-          const latestActivity = Math.max(Date.parse(player.lastViewedAt || 0) || 0, Date.parse(player.lastInvitedAt || 0) || 0);
-          if (latestActivity < cutoff) return false;
+        } else if (filterInvite && invite?.outcome !== inviteOutcome) return false;
+      }
+      if (filterGuild && player.latestGuild?.state !== guildState) return false;
+      if (options?.excludeIronCow && isIronCowPlayer(player, index)) return false;
+      if (filterActivity || filterEngagement) {
+        const playerObservations = index.observationLists.get(player.playerKey) || emptyRecords;
+        if (filterActivity && activityStateForObservation(playerObservations[0]) !== activityState) return false;
+        if (filterEngagement) {
+          const assessment = engagementAssessment(player, playerObservations, leaderboardEntries, now, { dataIndex: index });
+          if (engagementState === "playing") {
+            const recentlyObserved = playerObservations.some((event) => {
+              const age = now - Date.parse(event.viewedAt);
+              return age >= 0 && age <= app.config.engagementWindowMs && observationIndicatesOnline(event);
+            });
+            const recentlyInferred = assessment.state === "online" && assessment.evidence.some((item) => {
+              const age = now - Date.parse(item.at);
+              return age >= 0 && age <= app.config.engagementWindowMs;
+            });
+            if (!recentlyObserved && !recentlyInferred && socialActivityState(player, now, playerObservations[0]) !== "online") return false;
+          } else if (assessment.state !== engagementState) return false;
         }
-        if (!recruitmentMatch(player, options, index, now).matches) return false;
-        return true;
-      })
-      .sort((a, b) => {
-        if (sort === "name") return direction * a.currentName.localeCompare(b.currentName);
-        if (sort === "rank") {
-          const rankFor = (player) => category && category !== "all"
-            ? index.categoryRanks.get(player.playerKey)?.get(category) ?? Number.POSITIVE_INFINITY
-            : index.ranks.get(player.playerKey) ?? Number.POSITIVE_INFINITY;
-          return direction * (rankFor(a) - rankFor(b));
-        }
-        if (sort === "totalLevel") {
-          const aLevel = index.totalLevels.get(a.playerKey);
-          const bLevel = index.totalLevels.get(b.playerKey);
-          if (aLevel === undefined) return bLevel === undefined ? 0 : 1;
-          if (bLevel === undefined) return -1;
-          return direction * (aLevel - bLevel);
-        }
-        const aValue = Date.parse(a[sort] || 0) || 0;
-        const bValue = Date.parse(b[sort] || 0) || 0;
-        return direction * (aValue - bValue);
+      }
+      if (filterCategory && !index.categories.get(player.playerKey)?.has(category)) return false;
+      if (cutoff) {
+        const latestActivity = Math.max(Date.parse(player.lastViewedAt || 0) || 0, Date.parse(player.lastInvitedAt || 0) || 0);
+        if (latestActivity < cutoff) return false;
+      }
+      if (filterRecruitment && !recruitmentMatch(player, options, index, now).matches) return false;
+      return true;
+    });
+    if (sort === "name") {
+      return filtered.sort((a, b) => direction * a.currentName.localeCompare(b.currentName));
+    }
+    if (sort === "rank") {
+      const rankFor = (player) => filterCategory
+        ? index.categoryRanks.get(player.playerKey)?.get(category) ?? Number.POSITIVE_INFINITY
+        : index.ranks.get(player.playerKey) ?? Number.POSITIVE_INFINITY;
+      return filtered.sort((a, b) => direction * (rankFor(a) - rankFor(b)));
+    }
+    if (sort === "totalLevel") {
+      return filtered.sort((a, b) => {
+        const aLevel = index.totalLevels.get(a.playerKey);
+        const bLevel = index.totalLevels.get(b.playerKey);
+        if (aLevel === undefined) return bLevel === undefined ? 0 : 1;
+        if (bLevel === undefined) return -1;
+        return direction * (aLevel - bLevel);
       });
+    }
+    return filtered
+      .map((player) => ({ player, value: Date.parse(player[sort] || 0) || 0 }))
+      .sort((a, b) => direction * (a.value - b.value))
+      .map((item) => item.player);
   }
 
   app.core = Object.freeze({
@@ -957,6 +1062,7 @@
     inviteTime,
     inviteFollowup,
     recruitmentEvidence,
+    recruitmentFor,
     recruitmentMatch,
     profileEvidenceBetween,
     leaderboardEvidenceBetween,
@@ -1051,39 +1157,69 @@
       .map((rows) => ({ name: rows[0].currentName, playerKeys: rows.map((p) => p.playerKey) }));
   }
 
-  function compactSnapshot(source) {
-    const data = Object.fromEntries(stores.map((name) => [name, core.structuredCloneSafe(source[name] || [])]));
+  function compactSnapshot(source, options = {}) {
+    const clone = options.clone !== false;
+    const data = Object.fromEntries(stores.map((name) => [name, clone ? core.structuredCloneSafe(source[name] || []) : [...(source[name] || [])]]));
     const aliases = new Map();
-    const observations = new Map();
-    const invites = new Map();
     const report = { removedObservations: 0, removedInvites: 0, updatedInvites: 0, eventConflicts: 0, identityConflicts: nameConflicts(data.players) };
+
+    const observationBuckets = new Map();
     for (const observation of data.profileObservations) {
+      const bucketKey = `${observation.playerKey || ""}\0${observation.viewedAt || ""}`;
+      observationBuckets.set(bucketKey, (observationBuckets.get(bucketKey) || 0) + 1);
+    }
+    const observations = new Map();
+    const keptObservations = [];
+    for (const observation of data.profileObservations) {
+      const bucketKey = `${observation.playerKey || ""}\0${observation.viewedAt || ""}`;
+      if (observationBuckets.get(bucketKey) === 1) {
+        keptObservations.push(observation);
+        continue;
+      }
       const key = signature(observation);
       if (observations.has(key)) {
         aliases.set(observation.id, observations.get(key).id);
         report.removedObservations += 1;
-      } else observations.set(key, observation);
+      } else {
+        observations.set(key, observation);
+        keptObservations.push(observation);
+      }
     }
-    data.profileObservations = [...observations.values()];
+    data.profileObservations = keptObservations;
+
+    const inviteBuckets = new Map();
     for (const invite of data.inviteEvents) {
       if (aliases.has(invite.linkedObservationId)) invite.linkedObservationId = aliases.get(invite.linkedObservationId);
-      const key = inviteSignature(invite);
-      const previous = invites.get(key);
-      if (!previous) {
-        invites.set(key, invite);
+      const bucketKey = `${invite.playerKey || ""}\0${invite.attemptedAt || ""}\0${invite.detectedAt || ""}\0${invite.requestedName || ""}`;
+      inviteBuckets.set(bucketKey, (inviteBuckets.get(bucketKey) || 0) + 1);
+    }
+    const invites = new Map();
+    const keptInvites = [];
+    for (const invite of data.inviteEvents) {
+      const bucketKey = `${invite.playerKey || ""}\0${invite.attemptedAt || ""}\0${invite.detectedAt || ""}\0${invite.requestedName || ""}`;
+      if (inviteBuckets.get(bucketKey) === 1) {
+        keptInvites.push(invite);
         continue;
       }
+      const key = inviteSignature(invite);
+      const existingIndex = invites.get(key);
+      if (existingIndex === undefined) {
+        invites.set(key, keptInvites.length);
+        keptInvites.push(invite);
+        continue;
+      }
+      const previous = keptInvites[existingIndex];
       const merged = mergeInvite(previous, invite);
       if (merged.conflict) {
-        invites.set(`${key}|conflict:${invite.id}`, invite);
+        keptInvites.push(invite);
         report.eventConflicts += 1;
       } else {
-        invites.set(key, merged.record);
+        keptInvites[existingIndex] = merged.record;
         report.removedInvites += 1;
         if (signature(previous) !== signature(merged.record)) report.updatedInvites += 1;
       }
     }
-    data.inviteEvents = [...invites.values()];
+    data.inviteEvents = keptInvites;
     return { data, report };
   }
 
@@ -1312,6 +1448,32 @@
       language: "切换语言"
     },
     en: {
+      guildDirectory: "Guild directory",
+      guildDirectoryCount: "{count} guilds observed (deduplicated by ID)",
+      guildDirectoryLoading: "Open the guild leaderboard to save observed guild IDs.",
+      guildDirectoryHelp: "Counts only guilds returned by opened leaderboards; may not cover the whole server and may include disbanded guilds. Shared across characters on this site, preserved after refresh, and exported separately from character backups.",
+      exportGuildDirectory: "Export guild ID list",
+      guildDirectoryExportFailed: "Guild list export failed. Please try again.",
+      invitePages: "Invite Assistant pages",
+      recordsPage: "Records",
+      unqueriedPage: "Pending",
+      unqueriedSearch: "Search pending players",
+      unqueriedRules: "Collection and query rules",
+      unqueriedResultPinned: "Latest query: {name} (pinned)",
+      unqueriedResultOutsideFilters: "Latest query: {name} (pinned outside current filters)",
+      unqueriedHelp: "Collects players seen in non-Iron Cow chat and standard (including Steam) leaderboards; shows only never-viewed gray players while excluding known Iron Cow characters. System announcements appear first. Click a player to query without opening the game modal; removed on success or when the character name is not found.",
+      unqueriedCount: "{count} pending · {shown} matching",
+      unqueriedEmpty: "No matching pending players yet. Never-viewed gray players from non-Iron Cow chat or standard leaderboards appear here; known Iron Cow characters remain excluded.",
+      unqueriedNoMatch: "No matching players. Try another name.",
+      unqueriedPrevious: "Previous",
+      unqueriedNext: "Next",
+      unqueriedLeaderboard: "Leaderboard",
+      unqueriedChat: "Chat",
+      unqueriedSystemAnnouncement: "System announcement",
+      unqueriedExisting: "Unqueried local record",
+      unqueriedQuery: "Query profile",
+      unqueriedQuerying: "Querying…",
+      unqueriedTimeout: "Profile for {name} did not return yet; kept in list for retry.",
       rosterObserved: "Guild roster observation",
       rosterActivity: "Activity",
       rosterCombat: "Combat",
@@ -1342,6 +1504,8 @@
       showOnLeaderboards: "Leaderboards",
       showInChat: "Chat",
       showInSocial: "Social lists",
+      chatUnqueriedOnly: "Chat: show unqueried IDs only (one per ID)",
+      chatUnqueriedOnlyHint: "Keeps the earliest message per player in the current chat list; hides after a successful query and restores all messages when disabled.",
       openProfile: "Open player profile",
       profileUnavailable: "The player's native name is not available on the current page.",
       profileQueryUnavailable: "Cannot request the profile. Check the game connection; refresh the game after first installing the script.",
@@ -1424,6 +1588,7 @@
       engagementNotApplicable: "In a guild · not assessed",
       engagementEvidenceLeaderboard: "Inferred to be playing",
       leaderboardCaptured: "Leaderboard captured",
+      noGuildActivityUnrecorded: "No guild · Activity not recorded",
       guildStatus: "Guild status",
       inviting: "Invitation pending",
       invited: "Invited",
@@ -1437,8 +1602,17 @@
       exportJson: "Export full backup",
       exportCsv: "Export CSV",
       importJson: "Import backup",
+      importSocial: "Paste friend data",
+      socialImportSource: "Manual friend-list import",
+      socialObservedAt: "Friend data import time",
+      socialImportHelp: "One line per player: Name｜总等级 1799｜隐藏｜55天前. Also supports 图标（无文字标签）, 未显示, and 1年 16天前. Offline over 14 days marks red; activity icon marks green for 14 days. Existing guild records are preserved.",
+      socialImportInvalid: "Invalid format. Check four columns per line, activity format, and duplicate names.",
       clear: "Clear this character",
       deletePlayer: "Delete this player's records",
+      filtersSection: "Filters",
+      dataSection: "Backup & data",
+      expandSection: "Expand",
+      collapseSection: "Collapse",
       players: "Candidates",
       observations: "Views",
       invites: "Invites",
@@ -1469,6 +1643,10 @@
       unknown_error: "Unknown error",
       importTitle: "Import backup",
       importPreview: "Import preview",
+      sourceCharacter: "Source character",
+      sourceSite: "Source site",
+      exportedAt: "Exported at",
+      duplicate: "Duplicate",
       merge: "Smart merge",
       addOnly: "Add new data only",
       replace: "Replace all",
@@ -1613,14 +1791,45 @@
       standard: "标准",
       steam_standard: "标准（Steam）",
       ironman: "铁牛模式",
-      steam_ironman: "铁牛模式"
+      steam_ironman: "铁牛模式",
+      ironcow: "铁牛模式",
+      steam_ironcow: "铁牛模式"
     }),
     en: Object.freeze({
       standard: "Standard",
       steam_standard: "Standard (Steam)",
       ironman: "Iron Cow",
-      steam_ironman: "Iron Cow"
+      steam_ironman: "Iron Cow",
+      ironcow: "Iron Cow",
+      steam_ironcow: "Iron Cow"
     })
+  });
+
+  const ACTIVITY_STATE_KEYS = Object.freeze({
+    work: "activityWork",
+    offline: "activityOffline",
+    none: "activityNone",
+    unrecorded: "activityUnrecorded"
+  });
+
+  const ENGAGEMENT_STATE_KEYS = Object.freeze({
+    online: "engagementOnline",
+    offline: "engagementOffline",
+    insufficient: "engagementInsufficient",
+    not_applicable: "engagementNotApplicable"
+  });
+
+  const ZH_CHAT_CHANNEL_NAMES = Object.freeze({
+    chinese: "中文频道",
+    general: "综合频道",
+    guild: "公会频道",
+    whisper: "私聊",
+    party: "队伍频道",
+    moderator: "管理员频道",
+    trade: "交易频道",
+    recruitment: "招募频道",
+    help: "帮助频道",
+    english: "英文频道"
   });
 
   function normalizedLanguage(value) {
@@ -1635,7 +1844,7 @@
       // The visible game language is used when localStorage is unavailable.
     }
     const tabLabels = Array.from(root.document?.querySelectorAll?.('[role="tab"]') || [])
-      .map((tab) => String(tab.innerText || tab.textContent || "").trim());
+      .map((tab) => String(tab.textContent ?? tab.innerText ?? "").trim());
     const sidebarLanguage = app.sidebarIntegration?.sidebarLocale?.(tabLabels);
     if (sidebarLanguage) return sidebarLanguage;
     return normalizedLanguage(root.document?.documentElement?.lang || root.navigator?.language);
@@ -1683,21 +1892,11 @@
         return mappedName(guildRoleNames, value, language);
       },
       activityState(value) {
-        const key = {
-          work: "activityWork",
-          offline: "activityOffline",
-          none: "activityNone",
-          unrecorded: "activityUnrecorded"
-        }[value] || "activityUnrecorded";
+        const key = ACTIVITY_STATE_KEYS[value] || "activityUnrecorded";
         return messages[language][key] || messages.zh[key] || key;
       },
       engagementState(value) {
-        const key = {
-          online: "engagementOnline",
-          offline: "engagementOffline",
-          insufficient: "engagementInsufficient",
-          not_applicable: "engagementNotApplicable"
-        }[value] || "unknown";
+        const key = ENGAGEMENT_STATE_KEYS[value] || "unknown";
         return messages[language][key] || messages.zh[key] || key;
       },
       evidence(item) {
@@ -1706,12 +1905,7 @@
       },
       chatChannel(value) {
         const key = String(value || "").replace(/^\/chat_channel_types\//, "");
-        const names = language === "zh" ? {
-          chinese: "中文频道", general: "综合频道", guild: "公会频道", whisper: "私聊",
-          party: "队伍频道", moderator: "管理员频道", trade: "交易频道", recruitment: "招募频道",
-          help: "帮助频道", english: "英文频道"
-        } : {};
-        return names[key] || key;
+        return (language === "zh" ? ZH_CHAT_CHANNEL_NAMES[key] : null) || key;
       },
       leaderboardType(value) {
         return mappedName(leaderboardTypeNames, value, language);
@@ -1756,11 +1950,14 @@
     "use strict";
 
     if (window[options.marker]) return;
-    Object.defineProperty(window, options.marker, { value: true, configurable: false });
+    Object.defineProperty(window, options.marker, { value: true, configurable: true });
 
     const NativeWebSocket = window.WebSocket;
     if (typeof NativeWebSocket !== "function") return;
     const observed = new Set(options.observedTypes);
+    const observedPattern = observed.size
+      ? new RegExp(`"type"\\s*:\\s*"(?:${[...observed].map((type) => String(type).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})"`)
+      : null;
     const officialHost = /^api(?:-test)?\.milkywayidle(?:cn)?\.com$/i;
     const sockets = new Set();
 
@@ -1788,15 +1985,20 @@
       }));
     }
 
+    function numberOrNull(value) {
+      if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
+      const number = Number(value);
+      return Number.isFinite(number) ? number : null;
+    }
+
     function characterIdFromProfile(profile) {
       const sharable = asObject(profile.sharableCharacter);
-      const direct = sharable.id ?? sharable.characterId ?? profile.characterId ?? profile.characterID;
-      if (Number.isFinite(Number(direct))) return Number(direct);
+      const direct = numberOrNull(sharable.id ?? sharable.characterId ?? profile.characterId ?? profile.characterID);
+      if (direct !== null) return direct;
       const skills = Array.isArray(profile.characterSkills)
         ? profile.characterSkills
         : Object.values(asObject(profile.characterSkills));
-      const skillId = skills[0]?.characterID ?? skills[0]?.characterId;
-      return Number.isFinite(Number(skillId)) ? Number(skillId) : null;
+      return numberOrNull(skills[0]?.characterID ?? skills[0]?.characterId);
     }
 
     function profileActivityState(sharable) {
@@ -1805,10 +2007,6 @@
       if (sharable.hideOnlineStatus === true) return "none";
       if (sharable.isOnline === false) return "offline";
       return "none";
-    }
-
-    function numberOrNull(value) {
-      return Number.isFinite(Number(value)) ? Number(value) : null;
     }
 
     function listFrom(value) {
@@ -1916,7 +2114,7 @@
     function sanitizeLeaderboardRows(rows, isGuild = false) {
       if (!Array.isArray(rows)) return [];
       return rows.map((row) => ({
-        rank: Number.isFinite(Number(row?.rank)) ? Number(row.rank) : null,
+        rank: numberOrNull(row?.rank),
         name: typeof row?.name === "string" ? row.name : "",
         characterId: numberOrNull(row?.characterId ?? row?.characterID),
         ...(isGuild ? { guildId: ["number", "string"].includes(typeof (row?.id ?? row?.guildId))
@@ -1933,7 +2131,7 @@
       for (const [id, guildCharacter] of Object.entries(characterMap)) {
         const sharable = asObject(sharableMap[id]);
         result.push({
-          characterId: Number.isFinite(Number(id)) ? Number(id) : null,
+          characterId: numberOrNull(id),
           name: typeof sharable.name === "string" ? sharable.name : "",
           status: typeof guildCharacter?.status === "string" ? guildCharacter.status : "",
           role: typeof guildCharacter?.role === "string" ? guildCharacter.role : "",
@@ -2005,9 +2203,12 @@
           columnNames: Array.isArray(leaderboard.columnNames || message.columnNames)
             ? (leaderboard.columnNames || message.columnNames).slice(0, 4).map((value) => String(value || ""))
             : [],
-          rows: sanitizeLeaderboardRows(leaderboard.rows || message.rows, isGuild).concat(
-            isGuild ? sanitizeLeaderboardRows([message.personalRow || leaderboard.personalRow], true) : []
-          )
+          rows: (() => {
+            const personalRow = isGuild ? (message.personalRow || leaderboard.personalRow) : null;
+            return sanitizeLeaderboardRows(leaderboard.rows || message.rows, isGuild).concat(
+              personalRow ? sanitizeLeaderboardRows([personalRow], true) : []
+            );
+          })()
         };
       }
       if (type === "view_profile") {
@@ -2083,7 +2284,7 @@
     }
 
     function publish(direction, raw, capturedAt) {
-      if (typeof raw !== "string") return;
+      if (typeof raw !== "string" || !observedPattern || !observedPattern.test(raw)) return;
       let parsed;
       try {
         parsed = JSON.parse(raw);
@@ -2105,39 +2306,43 @@
       sockets.add(socket);
       const originalSend = socket.send;
       socket.send = function trackedSend(data) {
+        const result = originalSend.apply(this, arguments);
         publish("out", data);
-        return originalSend.apply(this, arguments);
+        return result;
       };
       socket.addEventListener("message", (event) => publish("in", event.data));
+      socket.addEventListener("close", () => sockets.delete(socket), { once: true });
       return socket;
     }
 
-    if (typeof window.addEventListener === "function") {
-      window.addEventListener(options.requestEvent, (event) => {
-        let request = null;
+    function handleProfileRequest(event) {
+      let request = null;
+      try {
+        request = JSON.parse(typeof event?.detail === "string" ? event.detail : "");
+      } catch (_error) {
+        return;
+      }
+      const requestId = typeof request?.requestId === "string" ? request.requestId : "";
+      const name = typeof request?.characterName === "string" ? request.characterName.trim() : "";
+      if (!requestId || requestId.length > 128) return;
+      if (!name || name.length > 64) return;
+      let accepted = false;
+      const socket = [...sockets].reverse().find((candidate) => candidate?.readyState === NativeWebSocket.OPEN);
+      if (socket) {
         try {
-          request = JSON.parse(typeof event?.detail === "string" ? event.detail : "");
+          socket.send(JSON.stringify({ type: "view_profile", viewProfileData: { characterName: name } }));
+          accepted = true;
         } catch (_error) {
-          return;
+          accepted = false;
         }
-        const requestId = typeof request?.requestId === "string" ? request.requestId : "";
-        const name = typeof request?.characterName === "string" ? request.characterName.trim() : "";
-        if (!requestId || requestId.length > 128) return;
-        if (!name || name.length > 64) return;
-        let accepted = false;
-        const socket = [...sockets].reverse().find((candidate) => candidate?.readyState === NativeWebSocket.OPEN);
-        if (socket) {
-          try {
-            socket.send(JSON.stringify({ type: "view_profile", viewProfileData: { characterName: name } }));
-            accepted = true;
-          } catch (_error) {
-            accepted = false;
-          }
-        }
-        window.dispatchEvent(new CustomEvent(options.responseEvent, {
-          detail: JSON.stringify({ requestId, accepted })
-        }));
-      });
+      }
+      window.dispatchEvent(new CustomEvent(options.responseEvent, {
+        detail: JSON.stringify({ requestId, accepted })
+      }));
+    }
+
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener(options.requestEvent, handleProfileRequest);
     }
 
     function WrappedWebSocket(url, protocols) {
@@ -2156,14 +2361,24 @@
     // sockets and replay relevant frames captured during that small gap.
     const developmentBridge = window.__mwiGitDevBridgeV1;
     if (developmentBridge && typeof developmentBridge === "object") {
-      const sockets = Array.isArray(developmentBridge.sockets) ? [...developmentBridge.sockets] : [];
+      const devSockets = Array.isArray(developmentBridge.sockets) ? [...developmentBridge.sockets] : [];
       const frames = Array.isArray(developmentBridge.frames) ? [...developmentBridge.frames] : [];
       developmentBridge.active = false;
-      for (const socket of sockets) observe(socket, socket?.url);
+      for (const socket of devSockets) observe(socket, socket?.url);
       for (const frame of frames) publish(frame?.direction, frame?.data, frame?.at);
       developmentBridge.frames.length = 0;
       developmentBridge.sockets.length = 0;
     }
+
+    function dispose() {
+      if (typeof window.removeEventListener === "function") {
+        window.removeEventListener(options.requestEvent, handleProfileRequest);
+      }
+      sockets.clear();
+      if (window.WebSocket === WrappedWebSocket) window.WebSocket = NativeWebSocket;
+      delete window[options.marker];
+    }
+    return dispose;
   }
 
   function source() {
@@ -2464,11 +2679,20 @@
         revision: snapshot.revision,
         rowCount: snapshot.rows.length
       };
-      const entries = snapshot.rows.map((row, index) => {
-        const player = core.playerFromLeaderboard(row, snapshot.capturedAt);
+      const entries = [];
+      const players = [];
+      for (let index = 0; index < snapshot.rows.length; index += 1) {
+        const row = snapshot.rows[index];
+        const player = core.playerFromLeaderboard({
+          name: row.name,
+          characterId: row.characterId,
+          typeHrid: capture.typeHrid,
+          categoryHrid: capture.categoryHrid
+        }, snapshot.capturedAt);
+        if (!player.normalizedName) continue;
         const value1 = core.nullableNumber(row.value1);
         const value2 = core.nullableNumber(row.value2);
-        return {
+        entries.push({
           id: `${captureId}:${index + 1}`,
           captureId,
           playerKey: player.playerKey,
@@ -2477,7 +2701,7 @@
           name: player.currentName,
           typeHrid: capture.typeHrid,
           categoryHrid: capture.categoryHrid,
-          filters: core.structuredCloneSafe(capture.filters),
+          filters: { ...capture.filters },
           filterKey: key,
           columnNames: [...capture.columnNames],
           rank: core.nullableNumber(row.rank),
@@ -2485,13 +2709,14 @@
           value2,
           experienceValue: value2 ?? value1,
           capturedAt: snapshot.capturedAt
-        };
-      }).filter((entry) => entry.normalizedName);
+        });
+        players.push(player);
+      }
       return {
         type: "record_leaderboard",
         capture,
         entries,
-        players: entries.map((entry) => core.playerFromLeaderboard(entry, snapshot.capturedAt))
+        players
       };
     }
 
@@ -2570,7 +2795,24 @@
         const pending = candidates[candidates.length - 1];
         if (pending) pending.resolved = true;
         const context = pending ? pending.context : { source: "unknown", leaderboard: null };
-        const duplicateKey = `${normalized}|${JSON.stringify(event.profile)}|${leaderboard?.revision || 0}`;
+        const profile = event.profile;
+        const metrics = profile.progressSnapshot?.metrics;
+        const duplicateKey = [
+          normalized,
+          profile.characterId ?? "",
+          profile.gameMode ?? "",
+          profile.guildId ?? "",
+          profile.guildName ?? "",
+          profile.guildRole ?? "",
+          profile.activityState ?? "",
+          profile.presenceSnapshot?.state ?? "",
+          profile.presenceSnapshot?.actionType ?? "",
+          metrics?.totalLevel ?? "",
+          metrics?.totalExperience ?? "",
+          metrics?.combatLevel ?? "",
+          metrics?.achievementsCompleted ?? "",
+          leaderboard?.revision || 0
+        ].join("|");
         const last = recentProfiles.get(duplicateKey);
         const time = Date.parse(event.at);
         if (last && time - last.at < config.duplicateWindowMs && (!pending || last.source === context.source)) return [];
@@ -2660,7 +2902,12 @@
       return [];
     }
 
+    function hasPending() {
+      return pendingProfiles.some((entry) => !entry.resolved) || pendingInvites.some((entry) => !entry.resolved);
+    }
+
     function expire(now = Date.now()) {
+      if (!pendingProfiles.length && !pendingInvites.length && !pendingLeaderboards.length && !recentProfiles.size) return [];
       prune(now);
       const actions = [];
       for (const entry of pendingProfiles) {
@@ -2687,7 +2934,7 @@
       };
     }
 
-    return { consume, expire, state };
+    return { consume, expire, hasPending, state };
   }
 
   app.contextTracker = Object.freeze({ createContextTracker });
@@ -2743,7 +2990,7 @@
 
   function dbRecord(namespace, kind, record) {
     const id = kind === "players" ? record.playerKey : record.id;
-    return { ...core.structuredCloneSafe(record), pk: `${namespace}::${id}`, namespace };
+    return { ...record, pk: `${namespace}::${id}`, namespace };
   }
 
   function publicRecord(record) {
@@ -2831,18 +3078,33 @@
     let databasePromise = null;
     // Retain only the last namespace. Shared view records are read-only to callers.
     let cachedView = null;
+    const snapshotRevisions = new WeakMap();
 
     function markChanged(transaction, namespace, names) {
       const metadata = transaction.objectStore("metadata");
       for (const name of names) metadata.put({
         pk: `${namespace}::revision:${name}`, namespace,
-        store: name, revision: root.crypto.randomUUID()
+        store: name, revision: core.uuid()
       });
     }
     const indexedDBImpl = options.indexedDB || root.indexedDB;
 
     function database() {
-      databasePromise = databasePromise || openDatabase(indexedDBImpl);
+      if (!databasePromise) {
+        databasePromise = openDatabase(indexedDBImpl).then((db) => {
+          db.onversionchange = () => {
+            db.close();
+            databasePromise = null;
+          };
+          db.onclose = () => {
+            databasePromise = null;
+          };
+          return db;
+        }).catch((error) => {
+          databasePromise = null;
+          throw error;
+        });
+      }
       return databasePromise;
     }
 
@@ -2869,9 +3131,11 @@
       try {
         const store = tx.objectStore("metadata");
         const namespace = guildNamespace(hostname);
+        const existingRecords = await requestPromise(store.index("namespace").getAll(namespace));
+        const existingById = new Map(existingRecords.map((record) => [record.guildId, record]));
         for (const record of incoming) {
           const pk = `${namespace}::guild:${record.guildId}`;
-          const existing = await requestPromise(store.get(pk));
+          const existing = existingById.get(record.guildId);
           store.put({ ...mergeGuild(existing, record), pk, namespace });
         }
         await done;
@@ -2912,7 +3176,28 @@
         await rewritePlayerKey(transaction, namespace, key, resolved.player.playerKey);
         store.delete(`${namespace}::${key}`);
       }
-      return dbRecord(namespace, "players", resolved.player);
+      return resolved.player;
+    }
+
+    async function writeObservation(tx, namespace, player, observation) {
+      const existing = await findPlayer(tx, namespace, player);
+      const merged = core.mergePlayer(existing, player);
+      if (existing && existing.playerKey !== merged.playerKey) {
+        await rewritePlayerKey(tx, namespace, existing.playerKey, merged.playerKey);
+        tx.objectStore("players").delete(`${namespace}::${existing.playerKey}`);
+      }
+      observation.playerKey = merged.playerKey;
+      const observationStore = tx.objectStore("profileObservations");
+      const existingObservations = await requestPromise(observationStore.index("namespace_player").getAll([namespace, merged.playerKey]));
+      const sameTime = existingObservations.filter((event) => event.viewedAt === observation.viewedAt);
+      if (sameTime.length) {
+        const key = app.dataQuality.signature(observation);
+        const duplicate = sameTime.find((event) => app.dataQuality.signature(event) === key);
+        if (duplicate) observation.id = duplicate.id;
+      }
+      tx.objectStore("players").put(dbRecord(namespace, "players", merged));
+      observationStore.put(dbRecord(namespace, "profileObservations", observation));
+      return { player: merged, observation };
     }
 
     async function recordObservation(namespace, player, observation) {
@@ -2920,23 +3205,30 @@
       const tx = db.transaction(["players", "profileObservations", "inviteEvents", "leaderboardEntries", "metadata"], "readwrite");
       const done = transactionPromise(tx);
       try {
-        const existing = await findPlayer(tx, namespace, player);
-        const merged = core.mergePlayer(existing && publicRecord(existing), player);
-        if (existing && existing.playerKey !== merged.playerKey) {
-          await rewritePlayerKey(tx, namespace, existing.playerKey, merged.playerKey);
-          tx.objectStore("players").delete(existing.pk);
-        }
-        observation.playerKey = merged.playerKey;
-        const observationStore = tx.objectStore("profileObservations");
-        const existingObservations = await requestPromise(observationStore.index("namespace_player").getAll([namespace, merged.playerKey]));
-        const key = app.dataQuality.signature(observation);
-        const duplicate = existingObservations.find((event) => app.dataQuality.signature(event) === key);
-        if (duplicate) observation.id = duplicate.id;
-        tx.objectStore("players").put(dbRecord(namespace, "players", merged));
-        observationStore.put(dbRecord(namespace, "profileObservations", observation));
+        const result = await writeObservation(tx, namespace, player, observation);
         markChanged(tx, namespace, ["players", "profileObservations"]);
         await done;
-        return { player: merged, observation };
+        return result;
+      } catch (error) {
+        tx.abort();
+        await done.catch(() => {});
+        throw error;
+      }
+    }
+
+    async function recordObservations(namespace, items) {
+      if (!items?.length) return [];
+      const db = await database();
+      const tx = db.transaction(["players", "profileObservations", "inviteEvents", "leaderboardEntries", "metadata"], "readwrite");
+      const done = transactionPromise(tx);
+      const results = [];
+      try {
+        for (const item of items) {
+          results.push(await writeObservation(tx, namespace, item.player, item.observation));
+        }
+        markChanged(tx, namespace, ["players", "profileObservations"]);
+        await done;
+        return results;
       } catch (error) {
         tx.abort();
         await done.catch(() => {});
@@ -2955,10 +3247,10 @@
           const player = players[index];
           if (!player?.normalizedName) continue;
           const existing = await findPlayer(tx, namespace, player);
-          const merged = core.mergePlayer(existing && publicRecord(existing), player);
+          const merged = core.mergePlayer(existing, player);
           if (existing && existing.playerKey !== merged.playerKey) {
             await rewritePlayerKey(tx, namespace, existing.playerKey, merged.playerKey);
-            tx.objectStore("players").delete(existing.pk);
+            tx.objectStore("players").delete(`${namespace}::${existing.playerKey}`);
           }
           if (entries[index]) {
             entries[index].playerKey = merged.playerKey;
@@ -2995,7 +3287,7 @@
       const done = transactionPromise(tx);
       try {
         const existing = await findPlayer(tx, namespace, player);
-        const merged = core.mergePlayer(existing && publicRecord(existing), player);
+        const merged = core.mergePlayer(existing, player);
         invite.playerKey = merged.playerKey;
         const inviteStore = tx.objectStore("inviteEvents");
         const existingInvites = await requestPromise(inviteStore.index("namespace_player").getAll([namespace, merged.playerKey]));
@@ -3029,10 +3321,10 @@
         for (const player of players || []) {
           if (!player?.normalizedName) continue;
           const existing = await findPlayer(tx, namespace, player);
-          const merged = core.mergePlayer(existing && publicRecord(existing), player);
+          const merged = core.mergePlayer(existing, player);
           if (existing && existing.playerKey !== merged.playerKey) {
             await rewritePlayerKey(tx, namespace, existing.playerKey, merged.playerKey);
-            tx.objectStore("players").delete(existing.pk);
+            tx.objectStore("players").delete(`${namespace}::${existing.playerKey}`);
           }
           tx.objectStore("players").put(dbRecord(namespace, "players", merged));
           mergedPlayers.push(merged);
@@ -3101,6 +3393,7 @@
         }));
         await done;
         const result = previous && DATA_STORES.every((name) => data[name] === previous.data[name]) ? previous.data : data;
+        snapshotRevisions.set(result, { namespace, revisions });
         if (options.reuse) cachedView = { namespace, revisions, data: result, fullReadAt: previous?.fullReadAt ?? Date.now() };
         return result;
       } catch (error) {
@@ -3120,9 +3413,29 @@
       const done = transactionPromise(tx);
       try {
         if (expected) {
+          const expectedMeta = snapshotRevisions.get(expected);
+          let currentRevisions = null;
+          if (expectedMeta?.namespace === namespace) {
+            const metadata = await requestPromise(tx.objectStore("metadata").index("namespace").getAll(namespace));
+            currentRevisions = new Map(metadata.filter((record) => record.store && record.revision)
+              .map((record) => [record.store, record.revision]));
+          }
           for (const name of app.dataQuality.stores) {
-            const records = await requestPromise(tx.objectStore(name).index("namespace").getAll(namespace));
-            if (JSON.stringify(records.map(publicRecord)) !== JSON.stringify(expected[name] || [])) throw new Error("maintenance_changed");
+            if (currentRevisions) {
+              const expectedRev = expectedMeta.revisions.get(name);
+              const currentRev = currentRevisions.get(name);
+              if (expectedRev !== currentRev) throw new Error("maintenance_changed");
+              if (expectedRev !== undefined) continue;
+            }
+            const expectedRows = expected[name] || [];
+            const index = tx.objectStore(name).index("namespace");
+            if (typeof index.count === "function") {
+              const count = await requestPromise(index.count(namespace));
+              if (count !== expectedRows.length) throw new Error("maintenance_changed");
+              if (count === 0) continue;
+            }
+            const records = await requestPromise(index.getAll(namespace));
+            if (JSON.stringify(records.map(publicRecord)) !== JSON.stringify(expectedRows)) throw new Error("maintenance_changed");
           }
         }
         for (const name of ["players", "profileObservations", "inviteEvents", "leaderboardCaptures", "leaderboardEntries"]) {
@@ -3167,9 +3480,10 @@
     async function close() {
       cachedView = null;
       if (!databasePromise) return;
-      const db = await databasePromise;
-      db.close();
+      const pending = databasePromise;
       databasePromise = null;
+      const db = await pending.catch(() => null);
+      if (db) db.close();
     }
 
     return {
@@ -3177,6 +3491,7 @@
       guildDirectory,
       recordGuildLeaderboard,
       recordObservation,
+      recordObservations,
       recordLeaderboard,
       recordInvite,
       upsertPlayers,
@@ -3237,11 +3552,21 @@
       const data = get(namespace);
       const merged = savePlayer(data, player);
       observation.playerKey = merged.playerKey;
-      const key = app.dataQuality.signature(observation);
-      const duplicate = data.profileObservations.find((event) => app.dataQuality.signature(event) === key);
+      const sameTime = data.profileObservations.filter((event) => event.playerKey === merged.playerKey && event.viewedAt === observation.viewedAt);
+      const duplicate = sameTime.length
+        ? (() => {
+          const key = app.dataQuality.signature(observation);
+          return sameTime.find((event) => app.dataQuality.signature(event) === key);
+        })()
+        : null;
       if (duplicate) observation.id = duplicate.id;
       else data.profileObservations.push(core.structuredCloneSafe(observation));
       return { player: merged, observation };
+    }
+    async function recordObservations(namespace, items) {
+      const results = [];
+      for (const item of items || []) results.push(await recordObservation(namespace, item.player, item.observation));
+      return results;
     }
     async function recordLeaderboard(namespace, players, capture, entries) {
       const data = get(namespace);
@@ -3317,6 +3642,7 @@
       snapshot,
       replaceSnapshot,
       recordObservation,
+      recordObservations,
       recordLeaderboard,
       recordInvite,
       upsertPlayers,
@@ -3655,19 +3981,59 @@
         }
       };
     }
-    const players = new Map(current.players.map((record) => [record.playerKey, core.structuredCloneSafe(record)]));
+    const players = new Map();
+    const byCharacterId = new Map();
+    const byNormalizedName = new Map();
+    function indexPlayer(record) {
+      players.set(record.playerKey, record);
+      const id = core.nullableNumber(record.characterId);
+      if (id !== null) {
+        if (!byCharacterId.has(id)) byCharacterId.set(id, new Set());
+        byCharacterId.get(id).add(record.playerKey);
+      }
+      const name = record.normalizedName || core.normalizeName(record.currentName);
+      if (name) {
+        if (!byNormalizedName.has(name)) byNormalizedName.set(name, new Set());
+        byNormalizedName.get(name).add(record.playerKey);
+      }
+    }
+    function unindexPlayer(key) {
+      const record = players.get(key);
+      if (!record) return;
+      players.delete(key);
+      const id = core.nullableNumber(record.characterId);
+      if (id !== null) byCharacterId.get(id)?.delete(key);
+      const name = record.normalizedName || core.normalizeName(record.currentName);
+      if (name) byNormalizedName.get(name)?.delete(key);
+    }
+    for (const record of current.players) indexPlayer(core.structuredCloneSafe(record));
     const knownNames = new Map();
-    for (const player of [...current.players, ...incoming.players]) {
-      if (player.characterId == null) continue;
-      if (!knownNames.has(player.normalizedName)) knownNames.set(player.normalizedName, new Set());
-      knownNames.get(player.normalizedName).add(Number(player.characterId));
+    for (const list of [current.players, incoming.players]) {
+      for (const player of list) {
+        if (player.characterId == null) continue;
+        if (!knownNames.has(player.normalizedName)) knownNames.set(player.normalizedName, new Set());
+        knownNames.get(player.normalizedName).add(Number(player.characterId));
+      }
     }
     const remap = new Map();
     const keyUpgrades = new Map();
     let addedPlayers = 0;
     let mergedPlayers = 0;
     for (const player of incoming.players) {
-      let candidates = [...players.values()];
+      const candidateKeys = new Set();
+      const id = core.nullableNumber(player.characterId);
+      if (id !== null) {
+        for (const key of byCharacterId.get(id) || []) candidateKeys.add(key);
+      }
+      const name = player.normalizedName || core.normalizeName(player.currentName);
+      if (name) {
+        for (const key of byNormalizedName.get(name) || []) candidateKeys.add(key);
+      }
+      let candidates = [];
+      for (const key of candidateKeys) {
+        const record = players.get(key);
+        if (record) candidates.push(record);
+      }
       if (knownNames.get(player.normalizedName)?.size > 1) {
         candidates = candidates.filter((record) => player.characterId == null
           ? record.characterId == null
@@ -3675,7 +4041,7 @@
       }
       const matches = app.dataQuality.identityMatches(candidates, player);
       if (!matches.length) {
-        players.set(player.playerKey, core.structuredCloneSafe(player));
+        indexPlayer(core.structuredCloneSafe(player));
         remap.set(player.playerKey, player.playerKey);
         addedPlayers += 1;
       } else {
@@ -3684,10 +4050,11 @@
           const resolved = app.dataQuality.mergeIdentity(candidates, player);
           resolvedKey = resolved.player.playerKey;
           for (const oldKey of resolved.oldKeys) {
-            players.delete(oldKey);
+            unindexPlayer(oldKey);
             keyUpgrades.set(oldKey, resolvedKey);
           }
-          players.set(resolvedKey, resolved.player);
+          unindexPlayer(resolvedKey);
+          indexPlayer(resolved.player);
         }
         remap.set(player.playerKey, resolvedKey);
         mergedPlayers += 1;
@@ -3716,8 +4083,11 @@
       );
       let added = 0;
       let skipped = 0;
+      const trackContentIds = strategy === "add" && (name === "profileObservations" || name === "inviteEvents");
       const signature = name === "inviteEvents" ? app.dataQuality.inviteSignature : app.dataQuality.signature;
-      const contentIds = new Map([...existing.values()].map((record) => [signature(record), record.id]));
+      const contentIds = trackContentIds
+        ? new Map([...existing.values()].map((record) => [signature(record), record.id]))
+        : null;
       for (const record of incoming[name] || []) {
         const next = core.structuredCloneSafe(record);
         if (hasPlayerKey) next.playerKey = resolveKey(remap.get(record.playerKey) || record.playerKey);
@@ -3735,15 +4105,18 @@
           skipped += 1;
           continue;
         }
-        if (strategy === "add" && ["profileObservations", "inviteEvents"].includes(name) && contentIds.has(signature(next))) {
-          const keptId = contentIds.get(signature(next));
-          if (name === "profileObservations") observationAliases.set(next.id, keptId);
-          else if (app.dataQuality.mergeInvite(existing.get(keptId), next).conflict) eventConflicts += 1;
-          skipped += 1;
-          continue;
+        if (trackContentIds) {
+          const nextSig = signature(next);
+          if (contentIds.has(nextSig)) {
+            const keptId = contentIds.get(nextSig);
+            if (name === "profileObservations") observationAliases.set(next.id, keptId);
+            else if (app.dataQuality.mergeInvite(existing.get(keptId), next).conflict) eventConflicts += 1;
+            skipped += 1;
+            continue;
+          }
+          contentIds.set(nextSig, next.id);
         }
         existing.set(next.id, next);
-        contentIds.set(signature(next), next.id);
         added += 1;
       }
       return { values: [...existing.values()], added, skipped };
@@ -3759,7 +4132,7 @@
       leaderboardCaptures: captures.values,
       leaderboardEntries: leaderboardEntries.values
     };
-    const compacted = strategy === "merge" ? app.dataQuality.compactSnapshot(combined) : { data: combined, report: {} };
+    const compacted = strategy === "merge" ? app.dataQuality.compactSnapshot(combined, { clone: false }) : { data: combined, report: {} };
     return {
       data: compacted.data,
       report: {
@@ -3915,18 +4288,30 @@
 
   function frameScheduler(callback) {
     let frame = 0;
+    let isTimeout = false;
     let destroyed = false;
     function request() {
       if (destroyed || frame) return;
-      const raf = root.requestAnimationFrame || ((fn) => root.setTimeout(fn, 16));
-      frame = raf(() => {
-        frame = 0;
-        if (!destroyed) callback();
-      });
+      if (typeof root.requestAnimationFrame === "function") {
+        isTimeout = false;
+        frame = root.requestAnimationFrame(() => {
+          frame = 0;
+          if (!destroyed) callback();
+        });
+      } else {
+        isTimeout = true;
+        frame = root.setTimeout(() => {
+          frame = 0;
+          if (!destroyed) callback();
+        }, 16);
+      }
     }
     function destroy() {
       destroyed = true;
-      if (frame && root.cancelAnimationFrame) root.cancelAnimationFrame(frame);
+      if (frame) {
+        if (isTimeout) root.clearTimeout?.(frame);
+        else root.cancelAnimationFrame?.(frame);
+      }
       frame = 0;
     }
     return { request, destroy };
@@ -4082,26 +4467,30 @@
     return node;
   }
 
-  function formatDate(value, language, options = {}) {
-    if (!value || !Number.isFinite(Date.parse(value))) return "—";
+  const DEFAULT_DATE_OPTIONS = Object.freeze({
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+
+  function formatDate(value, language, options) {
+    const timestamp = value ? Date.parse(value) : Number.NaN;
+    if (!Number.isFinite(timestamp)) return "—";
     const locale = language === "zh" ? "zh-CN" : "en-US";
-    const formatOptions = {
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      ...options
-    };
-    const key = JSON.stringify([locale, Object.entries(formatOptions).sort(([a], [b]) => a.localeCompare(b))]);
+    const customKeys = options && typeof options === "object" ? Object.keys(options) : [];
+    const key = customKeys.length
+      ? JSON.stringify([locale, Object.entries({ ...DEFAULT_DATE_OPTIONS, ...options }).sort(([a], [b]) => a.localeCompare(b))])
+      : locale;
     let formatter = dateFormatters.get(key);
     if (!formatter) {
-      formatter = new Intl.DateTimeFormat(locale, formatOptions);
+      formatter = new Intl.DateTimeFormat(locale, customKeys.length ? { ...DEFAULT_DATE_OPTIONS, ...options } : DEFAULT_DATE_OPTIONS);
       // Bound the cache even if callers introduce many custom formats.
       if (dateFormatters.size >= 32) dateFormatters.delete(dateFormatters.keys().next().value);
       dateFormatters.set(key, formatter);
     }
-    return formatter.format(new Date(value));
+    return formatter.format(new Date(timestamp));
   }
 
   function listen(node, type, handler, options) {
@@ -4249,11 +4638,11 @@
       border-bottom: 1px solid var(--mwi-git-metal);
       background: transparent;
     }
+    .mwi-git-panel--native .mwi-git-header { gap: 7px; }
     .mwi-git-title-block { min-width: 0; flex: 1; }
     .mwi-git-title { margin: 0; font-size: 17px; line-height: 1.2; letter-spacing: .01em; }
-    .mwi-git-header-meta { display: flex; min-width: 0; align-items: center; gap: 6px 10px; margin-top: 4px; color: var(--mwi-git-muted); font-size: 11px; line-height: 1.25; }
-    .mwi-git-local { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 5px; }
-    .mwi-git-local::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--mwi-git-scan); }
+    .mwi-git-header-meta { display: flex; flex-wrap: wrap; min-width: 0; align-items: center; gap: 6px 10px; margin-top: 4px; color: var(--mwi-git-muted); font-size: 11px; line-height: 1.25; }
+    .mwi-git-local { display: none; }
     .mwi-git-identity { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .mwi-git-version-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; color: var(--mwi-git-muted); font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums; }
     .mwi-git-version-check { border: 0; padding: 4px; color: var(--mwi-git-muted); background: transparent; font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
@@ -4276,21 +4665,23 @@
     .mwi-git-icon-button { width: 30px; height: 30px; font-size: 17px; }
     .mwi-git-button { min-height: 30px; padding: 0 9px; }
     .mwi-git-button:hover, .mwi-git-icon-button:hover { border-color: var(--mwi-git-scan); background: #414461; }
+    .mwi-git-button:disabled { opacity: .5; cursor: not-allowed; }
     .mwi-git-button--danger { color: #ffd7d2; border-color: rgba(228,111,97,.55); }
     .mwi-git-settings-button { min-height: 28px; white-space: nowrap; }
     .mwi-git-settings-button[aria-expanded="true"] { color: var(--mwi-git-scan); border-color: rgba(87,213,202,.58); }
     .mwi-git-display-settings {
       display: grid;
-      grid-template-columns: minmax(100px, 1fr) repeat(2, minmax(92px, auto));
+      grid-template-columns: 1fr;
       align-items: center;
       gap: 6px 14px;
       padding: 7px 14px;
-      border-bottom: 1px solid #3f4160;
+      border: 1px solid var(--mwi-git-metal);
+      border-radius: 5px;
       background: var(--mwi-git-panel);
     }
     .mwi-git-display-settings[hidden] { display: none; }
     .mwi-git-display-settings h3 { margin: 0; color: var(--mwi-git-muted); font-size: 12px; }
-    .mwi-git-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; cursor: pointer; }
+    .mwi-git-switch-row { display: flex; min-height: 30px; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; cursor: pointer; }
     .mwi-git-chat-filter-setting, .mwi-git-chat-filter-hint { grid-column: 1 / -1; }
     .mwi-git-chat-filter-hint { margin: 0; color: var(--mwi-git-muted); font-size: 11px; line-height: 1.5; }
     .mwi-git-chat-filtered-message { display: none !important; }
@@ -4321,18 +4712,17 @@
     }
     .mwi-git-switch:checked { border-color: var(--mwi-git-scan); background: rgba(76,201,192,.18); }
     .mwi-git-switch:checked::after { background: var(--mwi-git-scan); transform: translateX(13px); }
-    .mwi-git-collapsible { min-width: 0; background: var(--mwi-git-panel); }
+    .mwi-git-collapsible { min-width: 0; border: 1px solid var(--mwi-git-metal); border-radius: 5px; overflow: hidden; background: var(--mwi-git-panel); }
     .mwi-git-section-toggle {
       box-sizing: border-box;
       width: 100%;
-      min-height: 27px;
+      min-height: 34px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
       padding: 6px 12px;
       border: 0;
-      border-bottom: 1px solid rgba(52,70,91,.7);
       color: var(--mwi-git-muted);
       background: #292a46;
       font: inherit;
@@ -4353,7 +4743,7 @@
       transform: rotate(45deg);
       transition: transform 140ms ease;
     }
-    [data-collapsed="true"] > .mwi-git-section-toggle .mwi-git-section-chevron { margin-top: 2px; transform: rotate(-45deg); }
+    .mwi-git-panel [data-collapsed="true"] > .mwi-git-section-toggle .mwi-git-section-chevron { margin-top: 2px; transform: rotate(-45deg); }
     .mwi-git-collapsible > [hidden],
     .mwi-git-list-pane > [hidden],
     .mwi-git-detail-pane > [hidden] { display: none !important; }
@@ -4362,7 +4752,6 @@
       grid-template-columns: minmax(170px, 1.35fr) repeat(3, minmax(112px, .8fr));
       gap: 6px;
       padding: 8px 14px;
-      border-bottom: 1px solid #3f4160;
       background: var(--mwi-git-panel);
     }
     .mwi-git-input,
@@ -4377,6 +4766,7 @@
       font: inherit;
       font-size: 12px;
     }
+    .mwi-git-input { caret-color: var(--mwi-git-scan); }
     .mwi-git-input::placeholder { color: #8394aa; }
     .mwi-git-recruitment { grid-column: 1 / -1; min-width: 0; }
     .mwi-git-recruitment > summary { padding: 7px 0; cursor: pointer; font-size: 12px; font-weight: 600; }
@@ -4392,10 +4782,11 @@
     .mwi-git-filter-help { color: var(--mwi-git-muted); font-size: 11px; line-height: 1.5; margin: 8px 0 0; }
     .mwi-git-detail-followup { font-size: 12px; line-height: 1.5; margin-top: 6px; overflow-wrap: anywhere; }
     .mwi-git-match-reasons { padding-left: 18px; margin: 4px 0; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; color: var(--mwi-git-muted); }
-    .mwi-git-actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 7px 14px; border-bottom: 1px solid #3f4160; }
-    .mwi-git-summary { min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .mwi-git-actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 7px 14px; }
+    .mwi-git-summary { min-width: 0; margin-left: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
     .mwi-git-body { flex: 1; min-height: 260px; display: grid; grid-template-columns: minmax(240px, 39%) minmax(0, 1fr); overflow: hidden; border: 1px solid var(--mwi-git-metal); border-radius: 6px; }
     .mwi-git-list-pane, .mwi-git-detail-pane { min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; background: var(--mwi-git-panel); }
+    .mwi-git-list-pane:focus-visible, .mwi-git-detail-pane:focus-visible { outline: 2px solid var(--mwi-git-scan); outline-offset: -2px; }
     .mwi-git-list-pane { border-right: 1px solid var(--mwi-git-metal); }
     .mwi-git-list-pane > .mwi-git-section-toggle,
     .mwi-git-detail-pane > .mwi-git-section-toggle { position: sticky; top: 0; z-index: 2; }
@@ -4431,22 +4822,22 @@
     [data-status="invited"] .mwi-git-player-dot { background: var(--mwi-git-warning); box-shadow: none; }
     [data-status="invite_failed"] .mwi-git-player-dot { background: var(--mwi-git-error); box-shadow: none; }
     [data-state="ironcow"] .mwi-git-player-dot,
-    [data-state="joined"] .mwi-git-player-dot { background: #ef646f; box-shadow: none; }
-    [data-state="own_guild"] .mwi-git-player-dot { background: #aa83f2; box-shadow: 0 0 8px rgba(170,131,242,.35); }
-    [data-state="social_offline"] .mwi-git-player-dot { background: #ef646f; }
-    .mwi-git-player-dot[data-state="social_offline"] { background: #ef646f; }
-    [data-state="online"] .mwi-git-player-dot { background: #48d087; box-shadow: 0 0 9px rgba(72,208,135,.45); }
-    [data-state="offline"] .mwi-git-player-dot,
-    [data-state="insufficient"] .mwi-git-player-dot { background: #ef9a4b; box-shadow: 0 0 8px rgba(239,154,75,.38); }
-    [data-state="inviting"] .mwi-git-player-dot { background: #efbf4d; box-shadow: none; }
-    [data-state="unknown"] .mwi-git-player-dot { background: #818b9d; box-shadow: none; }
+    [data-state="joined"] .mwi-git-player-dot,
+    [data-state="social_offline"] .mwi-git-player-dot,
     .mwi-git-player-dot[data-state="ironcow"],
-    .mwi-git-player-dot[data-state="joined"] { background: #ef646f; box-shadow: none; }
+    .mwi-git-player-dot[data-state="joined"],
+    .mwi-git-player-dot[data-state="social_offline"] { background: #ef646f; box-shadow: none; }
+    [data-state="own_guild"] .mwi-git-player-dot,
     .mwi-git-player-dot[data-state="own_guild"] { background: #aa83f2; box-shadow: 0 0 8px rgba(170,131,242,.35); }
+    [data-state="online"] .mwi-git-player-dot,
     .mwi-git-player-dot[data-state="online"] { background: #48d087; box-shadow: 0 0 9px rgba(72,208,135,.45); }
+    [data-state="offline"] .mwi-git-player-dot,
+    [data-state="insufficient"] .mwi-git-player-dot,
     .mwi-git-player-dot[data-state="offline"],
     .mwi-git-player-dot[data-state="insufficient"] { background: #ef9a4b; box-shadow: 0 0 8px rgba(239,154,75,.38); }
+    [data-state="inviting"] .mwi-git-player-dot,
     .mwi-git-player-dot[data-state="inviting"] { background: #efbf4d; box-shadow: none; }
+    [data-state="unknown"] .mwi-git-player-dot,
     .mwi-git-player-dot[data-state="unknown"] { background: #818b9d; box-shadow: none; }
     .mwi-git-player-copy { grid-column: 2; min-width: 0; }
     .mwi-git-player-headline { display: flex; align-items: baseline; gap: 8px; min-width: 0; line-height: 15px; }
@@ -4636,20 +5027,6 @@
     .mwi-git-warning { color: #ffd99c; font-size: 12px; line-height: 1.5; }
     .mwi-git-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; margin-top: 14px; padding: 8px 0; position: sticky; bottom: -16px; background: var(--mwi-git-panel); }
     .mwi-git-toast { position: fixed; right: 18px; bottom: 124px; z-index: 2147483020; max-width: min(420px, calc(100vw - 36px)); padding: 11px 14px; border: 1px solid var(--mwi-git-metal); border-radius: 7px; color: var(--mwi-git-text); background: var(--mwi-git-panel-2); box-shadow: 0 14px 36px var(--mwi-git-shadow); font-size: 12px; }
-    .mwi-git-panel--native .mwi-git-header { gap: 7px; }
-    .mwi-git-panel--native .mwi-git-title { font-size: 17px; }
-    .mwi-git-header-meta { flex-wrap: wrap; }
-    .mwi-git-local { display: none; }
-    .mwi-git-summary { margin-left: 0; }
-    .mwi-git-collapsible { border: 1px solid var(--mwi-git-metal); border-radius: 5px; overflow: hidden; }
-    .mwi-git-section-toggle { min-height: 34px; border-bottom: 0; }
-    .mwi-git-toolbar { border-bottom: 0; }
-    .mwi-git-actions { border-bottom: 0; }
-    .mwi-git-display-settings { border: 1px solid var(--mwi-git-metal); border-radius: 5px; grid-template-columns: 1fr; }
-    .mwi-git-switch-row { min-height: 30px; }
-    .mwi-git-button:disabled { opacity: .5; cursor: not-allowed; }
-    .mwi-git-input { caret-color: var(--mwi-git-scan); }
-    .mwi-git-list-pane:focus-visible, .mwi-git-detail-pane:focus-visible { outline: 2px solid var(--mwi-git-scan); outline-offset: -2px; }
     @container (max-width: 600px) {
       .mwi-git-body { grid-template-columns: 1fr; grid-template-rows: minmax(130px, 40%) minmax(0, 1fr); }
       .mwi-git-body[data-players-collapsed="true"] { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
@@ -4699,6 +5076,7 @@
   const GAP = 8;
   let tooltip = null;
   let activeMarker = null;
+  let positionFrame = 0;
 
   function tooltipPositionFor(anchorRect, tooltipRect, viewport) {
     const width = Number(viewport?.width) || 0;
@@ -4767,48 +5145,96 @@
     return node?.closest?.(".mwi-git-guild-marker") || null;
   }
 
-  root.document.addEventListener("mouseover", (event) => {
+  function schedulePosition() {
+    if (!activeMarker || !tooltip || tooltip.hidden || positionFrame) return;
+    if (typeof root.requestAnimationFrame === "function") {
+      positionFrame = root.requestAnimationFrame(() => {
+        positionFrame = 0;
+        position();
+      });
+    } else {
+      position();
+    }
+  }
+
+  function handleMouseOver(event) {
     const marker = markerFor(event.target);
     if (!marker || marker.contains(event.relatedTarget)) return;
     show(marker);
-  }, true);
-  root.document.addEventListener("mouseout", (event) => {
+  }
+  function handleMouseOut(event) {
     const marker = markerFor(event.target);
     if (!marker || marker.contains(event.relatedTarget)) return;
     hide(marker);
-  }, true);
-  root.document.addEventListener("focusin", (event) => {
+  }
+  function handleFocusIn(event) {
     const marker = markerFor(event.target);
     if (marker) show(marker);
-  }, true);
-  root.document.addEventListener("focusout", (event) => {
+  }
+  function handleFocusOut(event) {
     const marker = markerFor(event.target);
     if (!marker || marker.contains(event.relatedTarget)) return;
     hide(marker);
-  }, true);
-  root.addEventListener("resize", position, { passive: true });
-  root.addEventListener("scroll", position, { capture: true, passive: true });
+  }
 
-  app.tooltip = Object.freeze({ tooltipPositionFor, position, hide });
+  root.document.addEventListener("mouseover", handleMouseOver, true);
+  root.document.addEventListener("mouseout", handleMouseOut, true);
+  root.document.addEventListener("focusin", handleFocusIn, true);
+  root.document.addEventListener("focusout", handleFocusOut, true);
+  root.addEventListener("resize", schedulePosition, { passive: true });
+  root.addEventListener("scroll", schedulePosition, { capture: true, passive: true });
+
+  function destroy() {
+    if (positionFrame) {
+      root.cancelAnimationFrame?.(positionFrame);
+      positionFrame = 0;
+    }
+    hide();
+    root.document?.removeEventListener?.("mouseover", handleMouseOver, true);
+    root.document?.removeEventListener?.("mouseout", handleMouseOut, true);
+    root.document?.removeEventListener?.("focusin", handleFocusIn, true);
+    root.document?.removeEventListener?.("focusout", handleFocusOut, true);
+    root.removeEventListener?.("resize", schedulePosition);
+    root.removeEventListener?.("scroll", schedulePosition, true);
+    tooltip?.remove?.();
+    tooltip = null;
+  }
+
+  app.tooltip = Object.freeze({ tooltipPositionFor, position, hide, destroy });
 })(globalThis);
 
 // ---- src/ui/sidebar-integration.js ----
+// Generated from the planning assistant's control/shared/sidebar-integration.js by scripts/sync-plugin-shared-modules.mjs.
 (function initSidebarIntegration(root) {
   "use strict";
 
   const app = (root.MWIGuildInviteTracker = root.MWIGuildInviteTracker || {});
   const SIDEBAR_LABELS = Object.freeze({
     zh: Object.freeze(["库存", "装备", "技能", "房屋", "配装", "收获"]),
-    en: Object.freeze(["Inventory", "Equipment", "Skills", "House", "Loadout", "Loadouts", "Harvest", "Gathering"])
+    en: Object.freeze([
+      "Inventory",
+      "Equipment",
+      "Skills",
+      "House",
+      "Loadout",
+      "Loadouts",
+      "Harvest",
+      "Gathering",
+    ]),
   });
   const EXPECTED_LABELS = new Set([...SIDEBAR_LABELS.zh, ...SIDEBAR_LABELS.en]);
   const SIDEBAR_ACTIVATION_EVENT = "mwi:sidebar-plugin-activated";
+  const SIDEBAR_ANCHOR_SELECTOR =
+    '[class*="tabPanelsContainer"], [role="tablist"], .MuiTabs-flexContainer, [class*="TabsComponent_"]';
 
   function createActivationCoordinator(options = {}) {
     const eventTarget = options.eventTarget;
     const CustomEventConstructor = options.CustomEvent;
     const owner = String(options.owner || "").trim();
-    const onDeactivate = typeof options.onDeactivate === "function" ? options.onDeactivate : () => {};
+    const onDeactivate =
+      typeof options.onDeactivate === "function"
+        ? options.onDeactivate
+        : () => {};
     let started = false;
 
     function handleActivation(event) {
@@ -4818,7 +5244,8 @@
 
     function start() {
       if (started) return true;
-      if (!owner || typeof eventTarget?.addEventListener !== "function") return false;
+      if (!owner || typeof eventTarget?.addEventListener !== "function")
+        return false;
       eventTarget.addEventListener(SIDEBAR_ACTIVATION_EVENT, handleActivation);
       started = true;
       return true;
@@ -4826,16 +5253,25 @@
 
     function announce() {
       if (!started) start();
-      if (!started || typeof eventTarget?.dispatchEvent !== "function" || typeof CustomEventConstructor !== "function") {
+      if (
+        !started ||
+        typeof eventTarget?.dispatchEvent !== "function" ||
+        typeof CustomEventConstructor !== "function"
+      ) {
         return false;
       }
-      eventTarget.dispatchEvent(new CustomEventConstructor(SIDEBAR_ACTIVATION_EVENT, { detail: owner }));
+      eventTarget.dispatchEvent(
+        new CustomEventConstructor(SIDEBAR_ACTIVATION_EVENT, { detail: owner }),
+      );
       return true;
     }
 
     function destroy() {
       if (!started) return;
-      eventTarget.removeEventListener(SIDEBAR_ACTIVATION_EVENT, handleActivation);
+      eventTarget.removeEventListener(
+        SIDEBAR_ACTIVATION_EVENT,
+        handleActivation,
+      );
       started = false;
     }
 
@@ -4847,14 +5283,14 @@
       eventTarget: windowRef?.document,
       CustomEvent: windowRef?.CustomEvent,
       owner,
-      onDeactivate
+      onDeactivate,
     });
     coordinator.start();
     return coordinator;
   }
 
   function normalizedLabel(element) {
-    return String(element?.innerText || element?.textContent || "")
+    return String(element?.textContent || element?.innerText || "")
       .replaceAll("\n", "")
       .trim();
   }
@@ -4873,46 +5309,127 @@
     let branch = tabBar;
     for (let depth = 0; depth < 12; depth += 1) {
       const parent = branch?.parentElement;
-      if (!parent || /^(BODY|HTML|MAIN)$/.test(parent.tagName || "")) return null;
+      if (!parent || /^(BODY|HTML|MAIN)$/.test(parent.tagName || ""))
+        return null;
       if (/tabPanelsContainer/.test(String(parent.className))) return null;
-      const hosts = Array.from(parent.children || []).filter(
-        (node) => node !== branch && /tabPanelsContainer/.test(String(node.className))
-      );
-      if (hosts.length) return hosts.length === 1 ? hosts[0] : null;
+      let match = null;
+      let count = 0;
+      const children = parent.children;
+      if (children) {
+        for (let i = 0; i < children.length; i += 1) {
+          const node = children[i];
+          if (
+            node !== branch &&
+            /tabPanelsContainer/.test(String(node.className))
+          ) {
+            match = node;
+            count += 1;
+            if (count > 1) return null;
+          }
+        }
+      }
+      if (count === 1) return match;
       branch = parent;
     }
     return null;
   }
 
-  function findSidebarIntegration(documentRef, preferredLanguage) {
-    if (!documentRef || typeof documentRef.getElementsByTagName !== "function") return null;
-    let best = null;
-    for (const candidate of Array.from(documentRef.getElementsByTagName("*"))) {
-      const children = Array.from(candidate.children || []);
-      if (children.length < 4) continue;
-      const recognized = children
-        .map((element) => ({ element, label: normalizedLabel(element) }))
-        .filter((tab) => EXPECTED_LABELS.has(tab.label));
-      if (recognized.length < 4) continue;
-      const detectedLanguage = sidebarLocale(recognized.map((tab) => tab.label));
-      const prototypeLabels = (detectedLanguage || preferredLanguage) === "en"
+  function evaluateSidebarCandidate(candidate, preferredLanguage) {
+    const children = candidate?.children;
+    if (!children || children.length < 4) return null;
+    const recognized = [];
+    for (let i = 0; i < children.length; i += 1) {
+      const element = children[i];
+      const label = normalizedLabel(element);
+      if (EXPECTED_LABELS.has(label)) recognized.push({ element, label });
+    }
+    if (recognized.length < 4) return null;
+    const detectedLanguage = sidebarLocale(recognized.map((tab) => tab.label));
+    const prototypeLabels =
+      (detectedLanguage || preferredLanguage) === "en"
         ? ["Inventory", "库存"]
         : ["库存", "Inventory"];
-      const prototype = recognized.find((tab) => prototypeLabels.includes(tab.label)) || recognized[0];
-      const panelHost = findPanelHost(candidate);
-      if (!panelHost) continue;
-      const rect = typeof candidate.getBoundingClientRect === "function"
+    const prototype =
+      recognized.find((tab) => prototypeLabels.includes(tab.label)) ||
+      recognized[0];
+    const panelHost = findPanelHost(candidate);
+    if (!panelHost) return null;
+    const rect =
+      typeof candidate.getBoundingClientRect === "function"
         ? candidate.getBoundingClientRect()
         : { width: 0, height: 0 };
-      const visible = candidate.isConnected !== false && rect.width > 0 && rect.height > 0;
-      const integration = {
-        tabBar: candidate,
-        tabPrototype: prototype.element,
-        panelHost,
-        detectedLanguage,
-        score: (visible ? 1000 : 0) + recognized.length
-      };
-      if (!best || integration.score > best.score) best = integration;
+    const visible =
+      candidate.isConnected !== false && rect.width > 0 && rect.height > 0;
+    return {
+      tabBar: candidate,
+      tabPrototype: prototype.element,
+      panelHost,
+      detectedLanguage,
+      score: (visible ? 1000 : 0) + recognized.length,
+    };
+  }
+
+  function findSidebarIntegration(documentRef, preferredLanguage) {
+    if (
+      !documentRef ||
+      (typeof documentRef.querySelectorAll !== "function" &&
+        typeof documentRef.getElementsByTagName !== "function")
+    ) {
+      return null;
+    }
+    let best = null;
+    const seen = new Set();
+    const consider = (candidate) => {
+      if (!candidate || seen.has(candidate)) return;
+      seen.add(candidate);
+      const integration = evaluateSidebarCandidate(
+        candidate,
+        preferredLanguage,
+      );
+      if (integration && (!best || integration.score > best.score))
+        best = integration;
+    };
+
+    if (typeof documentRef.querySelectorAll === "function") {
+      const anchors = documentRef.querySelectorAll(SIDEBAR_ANCHOR_SELECTOR);
+      for (let i = 0; i < anchors.length; i += 1) {
+        const anchor = anchors[i];
+        consider(anchor);
+        if (
+          /tabPanelsContainer/.test(String(anchor.className)) &&
+          anchor.parentElement
+        ) {
+          const siblings = anchor.parentElement.children;
+          if (siblings) {
+            for (let j = 0; j < siblings.length; j += 1) {
+              const sibling = siblings[j];
+              if (sibling === anchor) continue;
+              consider(sibling);
+              if (typeof sibling.getElementsByTagName === "function") {
+                const subNodes = sibling.getElementsByTagName("*");
+                for (let k = 0; k < subNodes.length; k += 1)
+                  consider(subNodes[k]);
+              }
+            }
+          }
+        } else if (
+          (!anchor.children || anchor.children.length < 4) &&
+          typeof anchor.getElementsByTagName === "function"
+        ) {
+          const subNodes = anchor.getElementsByTagName("*");
+          for (let k = 0; k < subNodes.length; k += 1) consider(subNodes[k]);
+        }
+      }
+      if (best) return best;
+    }
+
+    if (typeof documentRef.getElementsByTagName === "function") {
+      const all = documentRef.getElementsByTagName("*");
+      for (let i = 0; i < all.length; i += 1) {
+        const candidate = all[i];
+        if (!candidate?.children || candidate.children.length < 4) continue;
+        consider(candidate);
+      }
     }
     return best;
   }
@@ -4920,10 +5437,12 @@
   // cloneNode copies our markers into foreign tabs. A foreign identity always
   // wins; this plugin's existing tabs and panel roots have no ID.
   function hasForeignIdentity(node) {
-    return Boolean(node?.id ||
+    return Boolean(
+      node?.id ||
       node?.dataset?.mwitoolsCharacterTab === "true" ||
       node?.dataset?.mwiCreditTab === "true" ||
-      node?.hasAttribute?.("data-mooncake-enhancement-tab-button"));
+      node?.hasAttribute?.("data-mooncake-enhancement-tab-button"),
+    );
   }
 
   function isOwnedTab(node) {
@@ -4931,43 +5450,81 @@
   }
 
   function isOwnedPanel(node) {
-    return Boolean(node?.classList?.contains?.("mwi-git-panel") && !hasForeignIdentity(node));
+    return Boolean(
+      node?.classList?.contains?.("mwi-git-panel") && !hasForeignIdentity(node),
+    );
   }
 
-  function suppressStaleMounts(found, currentTab, currentPanel, ownsTab = isOwnedTab, ownsPanel = isOwnedPanel) {
+  function suppressStaleMounts(
+    found,
+    currentTab,
+    currentPanel,
+    ownsTab = isOwnedTab,
+    ownsPanel = isOwnedPanel,
+  ) {
     let staleTabWasSelected = false;
-    for (const candidate of Array.from(found?.tabBar?.children || [])) {
-      if (candidate === currentTab || !ownsTab(candidate)) continue;
-      if (candidate.dataset.mwiGitSuperseded === "true" && candidate.hidden) continue;
-      staleTabWasSelected ||= !candidate.hidden && (candidate.classList?.contains?.("Mui-selected") ||
-        candidate.getAttribute?.("aria-selected") === "true");
-      candidate.classList?.remove?.("Mui-selected");
-      candidate.setAttribute?.("aria-selected", "false");
-      candidate.setAttribute?.("aria-hidden", "true");
-      candidate.setAttribute?.("tabindex", "-1");
-      candidate.dataset.mwiGitSuperseded = "true";
-      candidate.hidden = true;
+    const tabChildren = found?.tabBar?.children;
+    if (tabChildren) {
+      for (let i = 0; i < tabChildren.length; i += 1) {
+        const candidate = tabChildren[i];
+        if (candidate === currentTab || !ownsTab(candidate)) continue;
+        if (candidate.dataset.mwiGitSuperseded === "true" && candidate.hidden)
+          continue;
+        staleTabWasSelected ||=
+          !candidate.hidden &&
+          (candidate.classList?.contains?.("Mui-selected") ||
+            candidate.getAttribute?.("aria-selected") === "true");
+        candidate.classList?.remove?.("Mui-selected");
+        candidate.setAttribute?.("aria-selected", "false");
+        candidate.setAttribute?.("aria-hidden", "true");
+        candidate.setAttribute?.("tabindex", "-1");
+        candidate.dataset.mwiGitSuperseded = "true";
+        candidate.hidden = true;
+      }
     }
-    for (const candidate of Array.from(found?.panelHost?.children || [])) {
-      if (candidate === currentPanel || !ownsPanel(candidate)) continue;
-      if (candidate.dataset.mwiGitSuperseded === "true" && candidate.hidden) continue;
-      candidate.setAttribute?.("aria-hidden", "true");
-      candidate.dataset.mwiGitSuperseded = "true";
-      candidate.hidden = true;
+    const panelChildren = found?.panelHost?.children;
+    if (panelChildren) {
+      for (let i = 0; i < panelChildren.length; i += 1) {
+        const candidate = panelChildren[i];
+        if (candidate === currentPanel || !ownsPanel(candidate)) continue;
+        if (candidate.dataset.mwiGitSuperseded === "true" && candidate.hidden)
+          continue;
+        candidate.setAttribute?.("aria-hidden", "true");
+        candidate.dataset.mwiGitSuperseded = "true";
+        candidate.hidden = true;
+      }
     }
     return staleTabWasSelected;
   }
 
-  function hasVisibleStaleMounts(found, currentTab, currentPanel, ownsTab = isOwnedTab, ownsPanel = isOwnedPanel) {
-    const staleTab = Array.from(found?.tabBar?.children || []).some(
-      (candidate) => candidate !== currentTab && ownsTab(candidate) && !candidate.hidden
-    );
-    if (staleTab) return true;
-    return Array.from(found?.panelHost?.children || []).some(
-      (candidate) => candidate !== currentPanel &&
-        ownsPanel(candidate) &&
-        !candidate.hidden
-    );
+  function hasVisibleStaleMounts(
+    found,
+    currentTab,
+    currentPanel,
+    ownsTab = isOwnedTab,
+    ownsPanel = isOwnedPanel,
+  ) {
+    const tabChildren = found?.tabBar?.children;
+    if (tabChildren) {
+      for (let i = 0; i < tabChildren.length; i += 1) {
+        const candidate = tabChildren[i];
+        if (candidate !== currentTab && ownsTab(candidate) && !candidate.hidden)
+          return true;
+      }
+    }
+    const panelChildren = found?.panelHost?.children;
+    if (panelChildren) {
+      for (let i = 0; i < panelChildren.length; i += 1) {
+        const candidate = panelChildren[i];
+        if (
+          candidate !== currentPanel &&
+          ownsPanel(candidate) &&
+          !candidate.hidden
+        )
+          return true;
+      }
+    }
+    return false;
   }
 
   function createController(options) {
@@ -4985,40 +5542,77 @@
     let destroyed = false;
     let started = false;
     let interval = null;
-    let scannedAt = -Infinity;
     let observedRoot = null;
-    const activationCoordinator = createDocumentActivationCoordinator(root, options.owner || app.config.appId, hide);
+    let observedTabBar = null;
+    let observedPanelHost = null;
+    let observedPanelEl = null;
+    const activationCoordinator = createDocumentActivationCoordinator(
+      root,
+      options.owner || app.config.appId,
+      hide,
+    );
 
     function isPrimaryAction(event) {
-      return !(event.button > 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey);
+      return !(
+        event.button > 0 ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.shiftKey
+      );
     }
 
     function isAvailable(candidate) {
-      return candidate?.matches?.('button,[role="tab"]') &&
+      return (
+        candidate?.matches?.('button,[role="tab"]') &&
         !candidate.closest('[hidden],[inert],[aria-hidden="true"]') &&
-        !candidate.disabled && candidate.getAttribute("aria-disabled") !== "true" &&
-        candidate.getClientRects().length > 0;
+        !candidate.disabled &&
+        candidate.getAttribute("aria-disabled") !== "true" &&
+        candidate.getClientRects().length > 0
+      );
     }
 
     // Release native content before another plugin stops a click at document
     // capture or the target. This also handles keyboard-generated clicks.
     function leaveForOtherTab(event) {
-      if (!isPrimaryAction(event)) return;
-      const target = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
-      const clicked = Array.from(integration?.tabBar.children || []).find((node) => node.contains(target));
-      if (clicked && clicked !== tab && isAvailable(clicked)) hide();
+      if (!active || !isPrimaryAction(event)) return;
+      const target =
+        event.target?.nodeType === 1
+          ? event.target
+          : event.target?.parentElement;
+      const children = integration?.tabBar?.children;
+      if (!children) return;
+      for (let i = 0; i < children.length; i += 1) {
+        const node = children[i];
+        if (node.contains(target)) {
+          if (node !== tab && isAvailable(node)) hide();
+          return;
+        }
+      }
     }
 
     function isSelected(node) {
-      return node?.getAttribute("aria-selected") === "true" || node?.classList.contains("Mui-selected");
+      return (
+        node?.getAttribute("aria-selected") === "true" ||
+        node?.classList.contains("Mui-selected")
+      );
     }
 
     function otherSelected(bar) {
-      return Array.from(bar?.children || []).some((node) => node !== tab && !node.hidden && isSelected(node));
+      const children = bar?.children;
+      if (!children) return false;
+      for (let i = 0; i < children.length; i += 1) {
+        const node = children[i];
+        if (node !== tab && !node.hidden && isSelected(node)) return true;
+      }
+      return false;
     }
 
     function ownsSelection() {
-      return tab?.getAttribute("aria-selected") === "true" && tab.classList.contains("Mui-selected");
+      return (
+        tab?.getAttribute("aria-selected") === "true" &&
+        tab.classList.contains("Mui-selected")
+      );
     }
 
     function captureSiblings() {
@@ -5029,10 +5623,11 @@
         hiddenNodes.delete(node);
       }
       for (const node of siblings) {
-        if (node === panel.element || hiddenNodes.has(node) || !node.style) continue;
+        if (node === panel.element || hiddenNodes.has(node) || !node.style)
+          continue;
         hiddenNodes.set(node, {
           value: node.style.getPropertyValue("display"),
-          priority: node.style.getPropertyPriority("display")
+          priority: node.style.getPropertyPriority("display"),
         });
         node.style.setProperty("display", "none", "important");
       }
@@ -5040,14 +5635,19 @@
 
     function restoreDisplay(node, previous) {
       // Do not overwrite a later visibility decision made by another plugin.
-      if (node.style.getPropertyValue("display") !== "none" ||
-        node.style.getPropertyPriority("display") !== "important") return;
-      if (previous.value) node.style.setProperty("display", previous.value, previous.priority);
+      if (
+        node.style.getPropertyValue("display") !== "none" ||
+        node.style.getPropertyPriority("display") !== "important"
+      )
+        return;
+      if (previous.value)
+        node.style.setProperty("display", previous.value, previous.priority);
       else node.style.removeProperty("display");
     }
 
     function restoreHiddenNodes() {
-      for (const [node, previous] of hiddenNodes) restoreDisplay(node, previous);
+      for (const [node, previous] of hiddenNodes)
+        restoreDisplay(node, previous);
       hiddenNodes.clear();
     }
 
@@ -5061,7 +5661,8 @@
       // Keep the same content, scroll and drafts after a delayed visibility write.
       for (const node of [integration.panelHost, panel.element]) {
         if (node.hidden) node.hidden = false;
-        if (node.style.getPropertyValue("display") === "none") node.style.removeProperty("display");
+        if (node.style.getPropertyValue("display") === "none")
+          node.style.removeProperty("display");
       }
       return true;
     }
@@ -5077,14 +5678,19 @@
     }
 
     function show(resume = false) {
-      if (!integration || !tab?.isConnected || !panel.isNativeMounted()) return false;
+      if (!integration || !tab?.isConnected || !panel.isNativeMounted())
+        return false;
       if (active && sync()) return true;
       activationCoordinator.announce();
       hide();
       captureSiblings();
-      for (const nativeTab of Array.from(integration.tabBar.children || [])) {
-        nativeTab.classList.remove("Mui-selected");
-        nativeTab.setAttribute("aria-selected", "false");
+      const nativeTabs = integration.tabBar.children;
+      if (nativeTabs) {
+        for (let i = 0; i < nativeTabs.length; i += 1) {
+          const nativeTab = nativeTabs[i];
+          nativeTab.classList.remove("Mui-selected");
+          nativeTab.setAttribute("aria-selected", "false");
+        }
       }
       tab.classList.add("Mui-selected");
       tab.setAttribute("aria-selected", "true");
@@ -5110,33 +5716,53 @@
         tab.parentElement === found.tabBar &&
         panel.isNativeMounted() &&
         panel.element.isConnected &&
-        panel.element.parentElement === found.panelHost
+        panel.element.parentElement === found.panelHost,
       );
     }
 
     function ensure() {
       if (destroyed) return false;
-      if (active && (otherSelected(integration?.tabBar) || (tab?.isConnected && !ownsSelection()))) hide();
-      const now = Date.now();
-      const valid = integration?.tabBar.isConnected && integration.panelHost.isConnected &&
+      if (
+        active &&
+        (otherSelected(integration?.tabBar) ||
+          (tab?.isConnected && !ownsSelection()))
+      )
+        hide();
+      const valid = Boolean(
+        integration?.tabBar.isConnected &&
+        integration.panelHost.isConnected &&
         integration.tabPrototype.parentElement === integration.tabBar &&
         findPanelHost(integration.tabBar) === integration.panelHost &&
-        integration.tabBar.getBoundingClientRect().width > 0;
-      const found = valid && now - scannedAt < 30000 ? integration : findSidebarIntegration(root.document, i18n.language);
-      if (found !== integration || !valid || now - scannedAt >= 30000) scannedAt = now;
+        integration.tabBar.getBoundingClientRect().width > 0,
+      );
+      const found = valid
+        ? integration
+        : findSidebarIntegration(root.document, i18n.language);
       if (!found) return false;
       watch(found);
-      const staleTabWasSelected = suppressStaleMounts(found, tab, panel.element, ownsTab, ownsPanel);
+      const staleTabWasSelected = suppressStaleMounts(
+        found,
+        tab,
+        panel.element,
+        ownsTab,
+        ownsPanel,
+      );
       if (mountedIn(found)) {
-        if (tab.textContent !== i18n.t("sidebar")) tab.textContent = i18n.t("sidebar");
+        if (tab.textContent !== i18n.t("sidebar"))
+          tab.textContent = i18n.t("sidebar");
         panel.disableFallback();
         if (staleTabWasSelected && !otherSelected(found.tabBar)) show();
         else if (active) sync();
         return true;
       }
       const resume = active;
-      const reopen = (resume || staleTabWasSelected) && !otherSelected(found.tabBar);
-      if (tab?.isConnected && tab.parentElement === found.tabBar && ownsTab(tab)) {
+      const reopen =
+        (resume || staleTabWasSelected) && !otherSelected(found.tabBar);
+      if (
+        tab?.isConnected &&
+        tab.parentElement === found.tabBar &&
+        ownsTab(tab)
+      ) {
         // MWITools may anchor P/L to Invite, so panel replacement must not move
         // or recreate the tab. Its document listeners retain this exact node.
         hide();
@@ -5181,30 +5807,104 @@
       }, 75);
     }
 
+    function isStrictlyInsidePanel(node) {
+      return Boolean(
+        panel?.element &&
+        node &&
+        node !== panel.element &&
+        panel.element.contains?.(node),
+      );
+    }
+
     function relevantMutation(records) {
-      if (!integration || !mountedIn(integration) ||
-        hasVisibleStaleMounts(integration, tab, panel.element, ownsTab, ownsPanel)) return true;
-      return active && records.some(({ target }) => {
-        const node = target.nodeType === 1 ? target : target.parentElement;
-        return node === panel.element || node === integration.panelHost || node === integration.tabBar ||
-          node === tab || integration.tabBar.contains(node) || node?.contains(integration.tabBar);
-      });
+      if (integration && mountedIn(integration) && records?.length) {
+        let allInsidePanel = true;
+        for (let i = 0; i < records.length; i += 1) {
+          const target = records[i].target;
+          const node = target?.nodeType === 1 ? target : target?.parentElement;
+          if (!isStrictlyInsidePanel(node)) {
+            allInsidePanel = false;
+            break;
+          }
+        }
+        if (allInsidePanel) return false;
+      }
+      if (
+        !integration ||
+        !mountedIn(integration) ||
+        hasVisibleStaleMounts(
+          integration,
+          tab,
+          panel.element,
+          ownsTab,
+          ownsPanel,
+        )
+      )
+        return true;
+      if (!active || !records?.length) return false;
+      for (let i = 0; i < records.length; i += 1) {
+        const target = records[i].target;
+        const node = target?.nodeType === 1 ? target : target?.parentElement;
+        if (!node || isStrictlyInsidePanel(node)) continue;
+        if (
+          node === panel.element ||
+          node === integration.panelHost ||
+          node === integration.tabBar ||
+          node === tab ||
+          integration.tabBar.contains(node) ||
+          node.contains?.(integration.tabBar)
+        ) {
+          return true;
+        }
+      }
+      return false;
     }
 
     let reconciling = false;
     function watch(found) {
       if (!observer || reconciling) return;
-      const localRoot = found?.panelHost.parentElement;
-      if (observedRoot === localRoot) return;
-      observedRoot = localRoot;
+      const nextRoot = root.document.documentElement || root.document;
+      const nextTabBar = found?.tabBar || null;
+      const nextPanelHost = found?.panelHost || null;
+      const nextPanelEl = panel?.element || null;
+      if (
+        observedRoot === nextRoot &&
+        observedTabBar === nextTabBar &&
+        observedPanelHost === nextPanelHost &&
+        observedPanelEl === nextPanelEl
+      ) {
+        return;
+      }
+      observedRoot = nextRoot;
+      observedTabBar = nextTabBar;
+      observedPanelHost = nextPanelHost;
+      observedPanelEl = nextPanelEl;
       observer.disconnect();
       // Global child-list observation catches a replaced sidebar; attribute
-      // observation stays within the sidebar instead of the full game DOM.
-      observer.observe(root.document.documentElement || root.document, { childList: true, subtree: true });
-      if (localRoot) observer.observe(localRoot, {
-        childList: true, subtree: true, attributes: true,
-        attributeFilter: ["hidden", "style", "class", "aria-selected"]
-      });
+      // observation stays scoped to tabBar, panelHost, and panel.element (no panel subtree).
+      if (nextRoot)
+        observer.observe(nextRoot, { childList: true, subtree: true });
+      if (nextTabBar) {
+        observer.observe(nextTabBar, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["hidden", "style", "class", "aria-selected"],
+        });
+      }
+      if (nextPanelHost) {
+        observer.observe(nextPanelHost, {
+          childList: true,
+          attributes: true,
+          attributeFilter: ["hidden", "style", "class"],
+        });
+      }
+      if (nextPanelEl) {
+        observer.observe(nextPanelEl, {
+          attributes: true,
+          attributeFilter: ["hidden", "style", "class"],
+        });
+      }
     }
 
     function start() {
@@ -5223,10 +5923,14 @@
           // Reconcile before paint; do not observe the display writes we own.
           observer.disconnect();
           reconciling = true;
-          try { ensure(); }
-          finally {
+          try {
+            ensure();
+          } finally {
             reconciling = false;
             observedRoot = null;
+            observedTabBar = null;
+            observedPanelHost = null;
+            observedPanelEl = null;
             if (!destroyed) watch(integration);
           }
         });
@@ -5252,6 +5956,10 @@
       if (scheduled) root.clearTimeout(scheduled);
       observer?.disconnect();
       observer = null;
+      observedRoot = null;
+      observedTabBar = null;
+      observedPanelHost = null;
+      observedPanelEl = null;
       activationCoordinator.destroy();
       root.removeEventListener?.("click", leaveForOtherTab, true);
       root.removeEventListener?.("pageshow", scheduleEnsure);
@@ -5262,7 +5970,8 @@
 
     function replacePanel(nextPanel) {
       if (destroyed || !nextPanel) return false;
-      const reopen = active && ownsSelection() && !otherSelected(integration?.tabBar);
+      const reopen =
+        active && ownsSelection() && !otherSelected(integration?.tabBar);
       hide();
       panel = nextPanel;
       const mounted = ensure();
@@ -5284,7 +5993,7 @@
     hasVisibleStaleMounts,
     createActivationCoordinator,
     createDocumentActivationCoordinator,
-    createController
+    createController,
   });
 })(globalThis);
 
@@ -5302,7 +6011,9 @@
   const FILTER_TOGGLE_CLASS = "mwi-git-leaderboard-filter-toggle";
   const summaryMapsCache = new WeakMap();
   let unviewedOnly = false;
+  let legacyCleaned = false;
   const ICON_SIZE_CANDIDATE_SELECTOR = 'img, svg, [aria-hidden="true"]';
+  const WORD_CHAR_PATTERN = /[\p{L}\p{N}_]/u;
 
   function latestByPlayer(events, dateField) {
     const map = new Map();
@@ -5364,7 +6075,7 @@
   }
 
   function normalizedCellText(cell) {
-    return String(cell?.innerText || cell?.textContent || "").trim();
+    return String(cell?.textContent ?? cell?.innerText ?? "").trim();
   }
 
   function isLeaderboardTable(table) {
@@ -5401,18 +6112,15 @@
     const exact = maps.byName.get(normalizedName) || null;
     if (exact || !normalizedName) return exact;
 
-    let bestMatch = null;
-    let bestLength = -1;
-    for (const [candidateName, player] of maps.byName) {
-      if (!candidateName || !normalizedName.endsWith(candidateName)) continue;
-      const decoration = normalizedName.slice(0, -candidateName.length);
-      if (!decoration || /[\p{L}\p{N}_]/u.test(decoration)) continue;
-      if (candidateName.length > bestLength) {
-        bestMatch = player;
-        bestLength = candidateName.length;
-      }
+    let offset = 0;
+    for (const ch of normalizedName) {
+      if (WORD_CHAR_PATTERN.test(ch)) break;
+      offset += ch.length;
+      if (offset >= normalizedName.length) break;
+      const match = maps.byName.get(normalizedName.slice(offset));
+      if (match) return match;
     }
-    return bestMatch;
+    return null;
   }
 
   function isOwnGuild(player, identity) {
@@ -5474,14 +6182,17 @@
 
   function applyLeaderboardRowFilter(row, unviewed, enabled = unviewedOnly) {
     if (!row?.classList) return;
-    if (enabled && !unviewed) row.classList.add(FILTERED_ROW_CLASS);
-    else row.classList.remove(FILTERED_ROW_CLASS);
+    if (enabled && !unviewed) {
+      if (!row.classList.contains?.(FILTERED_ROW_CLASS)) row.classList.add(FILTERED_ROW_CLASS);
+    } else if (!row.classList.contains || row.classList.contains(FILTERED_ROW_CLASS)) {
+      row.classList.remove(FILTERED_ROW_CLASS);
+    }
   }
 
-  function titleFor(player, observation, invite, identity, i18n, assessment, totalLevel = null, index = null) {
-    const state = guildMarkerState(player, invite, identity, observation, assessment, index);
+  function titleFor(player, observation, invite, identity, i18n, assessment, totalLevel = null, index = null, knownState = null, now = Date.now()) {
+    const state = knownState || guildMarkerState(player, invite, identity, observation, assessment, index);
     const directPlaying = player?.latestGuild?.state === "none" && core.observationIndicatesOnline(observation);
-    const socialState = core.socialActivityState(player, Date.now(), observation);
+    const socialState = core.socialActivityState(player, now, observation);
     const parts = [
       socialState && (state === socialState || state === "social_offline")
         ? `${i18n.t("socialImportSource")} · ${player.socialSnapshot.presence} · ${player.socialSnapshot.activity}`
@@ -5562,8 +6273,12 @@
   }
 
   function updateMarkers(rows, maps, identity, i18n, used) {
-    rows.forEach(({ row, cell, name }) => {
+    const now = Date.now();
+    // Phase 1: measure layout and compute marker state before mutating DOM.
+    const updates = rows.map(({ row, cell, name }) => {
       const host = markerHostForCell(cell);
+      const marker = cell.querySelector?.('.mwi-git-guild-marker[data-location="leaderboard"]') || null;
+      const markerSize = `${markerSizeForCell(host)}px`;
       const player = playerForLeaderboardName(name, maps);
       const observation = player ? maps.observations.get(player.playerKey) : null;
       const invite = player ? maps.invites.get(player.playerKey) : null;
@@ -5572,32 +6287,39 @@
           player,
           maps.observationLists.get(player.playerKey),
           maps.leaderboardEntries,
-          Date.now(),
+          now,
           { dataIndex: maps.dataIndex }
         )
         : null;
       const state = guildMarkerState(player, invite, identity, observation, assessment, maps.dataIndex);
-      let marker = cell.querySelector?.('.mwi-git-guild-marker[data-location="leaderboard"]') || null;
       const totalLevel = player ? maps.dataIndex.totalLevels.get(player.playerKey) : null;
-      const title = titleFor(player, observation, invite, identity, i18n, assessment, totalLevel, maps.dataIndex);
+      const title = titleFor(player, observation, invite, identity, i18n, assessment, totalLevel, maps.dataIndex, state, now);
+      const unviewed = isUnviewedPlayer(player);
+      return { row, host, name, marker, markerSize, state, title, unviewed };
+    });
+    // Phase 2: apply only changed DOM writes.
+    for (const item of updates) {
+      let marker = item.marker;
       if (!marker) marker = app.dom.element("span", {
         className: "mwi-git-guild-marker",
         attributes: { role: "img", tabindex: "0" }
       });
       if (marker.dataset.location !== "leaderboard") marker.dataset.location = "leaderboard";
-      if (marker.dataset.state !== state) marker.dataset.state = state;
-      const unviewed = isUnviewedPlayer(player);
-      if (marker.dataset.unviewed !== String(unviewed)) marker.dataset.unviewed = String(unviewed);
-      if (marker.dataset.tooltip !== title) marker.dataset.tooltip = title;
+      if (marker.dataset.state !== item.state) marker.dataset.state = item.state;
+      const unviewedValue = String(item.unviewed);
+      if (marker.dataset.unviewed !== unviewedValue) marker.dataset.unviewed = unviewedValue;
+      if (marker.dataset.tooltip !== item.title) marker.dataset.tooltip = item.title;
       if (marker.hasAttribute("title")) marker.removeAttribute("title");
-      const ariaLabel = `${name}: ${title.replace(/\n/g, ", ")}`;
+      const ariaLabel = `${item.name}: ${item.title.replace(/\n/g, ", ")}`;
       if (marker.getAttribute("aria-label") !== ariaLabel) marker.setAttribute("aria-label", ariaLabel);
-      setStyleIfChanged(marker, "--mwi-git-marker-size", `${markerSizeForCell(host)}px`);
-      host.classList?.add("mwi-git-marker-host--leaderboard");
-      if (host.firstChild !== marker) host.prepend(marker);
-      applyLeaderboardRowFilter(row, unviewed);
+      setStyleIfChanged(marker, "--mwi-git-marker-size", item.markerSize);
+      if (!item.host.classList?.contains?.("mwi-git-marker-host--leaderboard")) {
+        item.host.classList?.add("mwi-git-marker-host--leaderboard");
+      }
+      if (item.host.firstChild !== marker) item.host.prepend(marker);
+      applyLeaderboardRowFilter(item.row, item.unviewed);
       used.add(marker);
-    });
+    }
   }
 
   function clearLeaderboardRowFilters() {
@@ -5616,8 +6338,9 @@
     const label = toggle.querySelector?.(".mwi-git-leaderboard-filter-label");
     const text = i18n.t("showUnviewedOnly");
     if (label && label.textContent !== text) label.textContent = text;
-    toggle.setAttribute("aria-pressed", String(unviewedOnly));
-    toggle.title = text;
+    const pressed = String(unviewedOnly);
+    if (toggle.getAttribute?.("aria-pressed") !== pressed) toggle.setAttribute("aria-pressed", pressed);
+    if (toggle.title !== text) toggle.title = text;
   }
 
   function filterToggle(i18n) {
@@ -5651,19 +6374,24 @@
     const panel = content?.parentElement;
     if (!tableContainer || !content || !panel) return null;
 
-    const toggle = filterToggle(i18n);
-    toggle.parentElement?.classList?.remove("mwi-git-leaderboard-filter-host");
     const panelRect = panel.getBoundingClientRect?.();
     const tableRect = table.getBoundingClientRect?.();
     const sideSpace = panelRect && tableRect ? tableRect.left - panelRect.left : 0;
+    const toggle = filterToggle(i18n);
     if (sideSpace >= 220) {
-      panel.classList?.add("mwi-git-leaderboard-filter-host");
-      toggle.dataset.placement = "side";
-      toggle.style.setProperty("--mwi-git-filter-top", `${Math.max(0, tableRect.top - panelRect.top)}px`);
-      toggle.style.setProperty("--mwi-git-filter-inline-end", `${Math.max(0, panelRect.right - tableRect.left + 12)}px`);
+      if (toggle.parentElement && toggle.parentElement !== panel) {
+        toggle.parentElement.classList?.remove("mwi-git-leaderboard-filter-host");
+      }
+      if (!panel.classList?.contains?.("mwi-git-leaderboard-filter-host")) {
+        panel.classList?.add("mwi-git-leaderboard-filter-host");
+      }
+      if (toggle.dataset.placement !== "side") toggle.dataset.placement = "side";
+      setStyleIfChanged(toggle, "--mwi-git-filter-top", `${Math.max(0, tableRect.top - panelRect.top)}px`);
+      setStyleIfChanged(toggle, "--mwi-git-filter-inline-end", `${Math.max(0, panelRect.right - tableRect.left + 12)}px`);
       if (toggle.parentElement !== panel) panel.append(toggle);
     } else {
-      toggle.dataset.placement = "top";
+      toggle.parentElement?.classList?.remove("mwi-git-leaderboard-filter-host");
+      if (toggle.dataset.placement !== "top") toggle.dataset.placement = "top";
       if (toggle.parentElement !== content || toggle.nextSibling !== tableContainer) {
         content.insertBefore(toggle, tableContainer);
       }
@@ -5692,8 +6420,11 @@
 
   function decorate(data, i18n, identity, enabled = true, leaderboard = null) {
     const maps = summaryMaps(data);
-    for (const legacy of Array.from(root.document.querySelectorAll(".mwi-git-status"))) legacy.remove();
-    removeLegacyRails();
+    if (!legacyCleaned) {
+      legacyCleaned = true;
+      for (const legacy of Array.from(root.document.querySelectorAll(".mwi-git-status"))) legacy.remove();
+      removeLegacyRails();
+    }
     if (!enabled) {
       clearMarkers();
       removeFilterToggle(true);
@@ -5726,6 +6457,7 @@
   }
 
   function clear() {
+    legacyCleaned = false;
     removeLegacyRails();
     clearMarkers();
     removeFilterToggle(true);
@@ -5813,7 +6545,7 @@
       !child.classList?.contains("mwi-git-guild-marker") && !(child.children?.length > 0)
     );
     return [node, ...leaves]
-      .map((child) => String(child?.innerText || child?.textContent || "").trim())
+      .map((child) => String(child?.textContent ?? child?.innerText ?? "").trim())
       .filter((text) => text && text.length <= 64 && /[\p{L}\p{N}]/u.test(text) && (includeNumeric || !/^\d+$/.test(text)));
   }
 
@@ -5850,12 +6582,14 @@
     }
   }
 
-  function filterMessages(targets, maps, enabled = false) {
+  function filterMessages(targets, maps, enabled = false, resolvedNames = null) {
     const namesByMessage = new Map();
     for (const { node, name } of targets) {
       const message = node.closest?.(CHAT_MESSAGE_SELECTOR);
       if (message && !node.closest?.(".mwi-git-panel")) {
-        namesByMessage.set(message, name || chatCharacterName(node, maps));
+        const resolved = name || resolvedNames?.get(node) || chatCharacterName(node, maps);
+        if (resolvedNames && !resolvedNames.has(node)) resolvedNames.set(node, resolved);
+        namesByMessage.set(message, resolved);
       }
     }
     // Recompute from the current DOM in chronological order. Separate mounted
@@ -5874,8 +6608,11 @@
         filtered = !normalizedName || !app.leaderboardDecorations.isUnviewedPlayer(player) || seen.has(key);
         if (!filtered) seen.add(key);
       }
-      if (filtered) message.classList.add(FILTERED_MESSAGE_CLASS);
-      else message.classList.remove(FILTERED_MESSAGE_CLASS);
+      if (filtered) {
+        if (!message.classList.contains?.(FILTERED_MESSAGE_CLASS)) message.classList.add(FILTERED_MESSAGE_CLASS);
+      } else if (!message.classList.contains || message.classList.contains(FILTERED_MESSAGE_CLASS)) {
+        message.classList.remove(FILTERED_MESSAGE_CLASS);
+      }
     }
   }
 
@@ -5903,21 +6640,23 @@
   function decorate(data, i18n, identity, enabled = true, onOpenProfile = null, unqueriedOnly = false) {
     const maps = app.leaderboardDecorations.summaryMaps(data);
     const targets = chatNameTargets();
-    if (unqueriedOnly) filterMessages(targets, maps, true);
+    const resolvedNames = new Map();
+    if (unqueriedOnly) filterMessages(targets, maps, true, resolvedNames);
     else clearFilter();
     if (!enabled) {
       clear();
       return;
     }
+    const now = Date.now();
     const used = new Set();
     const timestamps = new Set();
     for (const { node: nameNode, name: systemName } of targets) {
       if (nameNode.closest?.(".mwi-git-panel")) continue;
-      const name = systemName || chatCharacterName(nameNode, maps);
+      const name = systemName || resolvedNames.get(nameNode) || chatCharacterName(nameNode, maps);
       if (!name) continue;
       const timestamp = timestampForName(nameNode);
       if (timestamp) {
-        timestamp.classList.add("mwi-git-chat-timestamp");
+        if (!timestamp.classList.contains?.("mwi-git-chat-timestamp")) timestamp.classList.add("mwi-git-chat-timestamp");
         timestamps.add(timestamp);
       }
       const player = maps.byName.get(core.normalizeName(name)) || null;
@@ -5928,7 +6667,7 @@
           player,
           maps.observationLists.get(player.playerKey),
           maps.leaderboardEntries,
-          Date.now(),
+          now,
           { dataIndex: maps.dataIndex }
         )
         : null;
@@ -5937,13 +6676,13 @@
         (child) => child.classList?.contains("mwi-git-guild-marker") && child.dataset.location === "chat"
       );
       const totalLevel = player ? maps.dataIndex.totalLevels.get(player.playerKey) : null;
-      const title = app.leaderboardDecorations.titleFor(player, observation, invite, identity, i18n, assessment, totalLevel, maps.dataIndex);
+      const title = app.leaderboardDecorations.titleFor(player, observation, invite, identity, i18n, assessment, totalLevel, maps.dataIndex, state, now);
       if (!marker) marker = app.dom.element("span", {
         className: "mwi-git-guild-marker mwi-git-guild-marker--chat",
         attributes: { role: "img", tabindex: "0" }
       });
       if (marker.dataset.location !== "chat") marker.dataset.location = "chat";
-      marker.dataset.playerName = name;
+      if (marker.dataset.playerName !== name) marker.dataset.playerName = name;
       if (marker.dataset.state !== state) marker.dataset.state = state;
       if (marker.dataset.tooltip !== title) marker.dataset.tooltip = title;
       if (marker.hasAttribute("title")) marker.removeAttribute("title");
@@ -5992,7 +6731,7 @@
   const SOCIAL_HEADER = /^(?:朋友|friends?|已屏蔽玩家|blocked players?)\s*(?:\(\s*\d+\s*\/\s*\d+\s*\))?$/i;
 
   function normalizedText(node) {
-    return String(node?.innerText || node?.textContent || "").trim();
+    return String(node?.textContent ?? node?.innerText ?? "").trim();
   }
 
   function isSocialTable(table) {
@@ -6027,7 +6766,9 @@
       return;
     }
     const maps = app.leaderboardDecorations.summaryMaps(data);
-    const used = new Set();
+    const now = Date.now();
+    const updates = [];
+    // Phase 1: measure layout and compute marker state before mutating DOM.
     for (const table of Array.from(root.document.querySelectorAll("table"))) {
       if (!isSocialTable(table)) continue;
       for (const { cell, host, name } of socialRows(table, maps)) {
@@ -6039,34 +6780,40 @@
             player,
             maps.observationLists.get(player.playerKey),
             maps.leaderboardEntries,
-            Date.now(),
+            now,
             { dataIndex: maps.dataIndex }
           )
           : null;
         const state = app.leaderboardDecorations.guildMarkerState(player, invite, identity, observation, assessment, maps.dataIndex);
         const totalLevel = player ? maps.dataIndex.totalLevels.get(player.playerKey) : null;
-        const title = app.leaderboardDecorations.titleFor(player, observation, invite, identity, i18n, assessment, totalLevel, maps.dataIndex);
-        let marker = cell.querySelector?.('.mwi-git-guild-marker[data-location="social"]') || null;
-        if (!marker) marker = app.dom.element("span", {
-          className: "mwi-git-guild-marker mwi-git-guild-marker--social",
-          attributes: { role: "img", tabindex: "0" }
-        });
-        marker.dataset.location = "social";
-        marker.dataset.playerName = name;
-        marker.dataset.state = state;
-        marker.dataset.tooltip = title;
-        if (marker.hasAttribute("title")) marker.removeAttribute("title");
-        marker.setAttribute("aria-label", `${name}: ${title.replace(/\n/g, ", ")}`);
-        app.leaderboardDecorations.setStyleIfChanged(
-          marker,
-          "--mwi-git-marker-size",
-          `${app.leaderboardDecorations.markerSizeForCell(host)}px`
-        );
-        app.profileNavigation?.bindMarker(marker, name, onOpenProfile);
-        host.classList?.add("mwi-git-marker-host--social");
-        if (host.firstChild !== marker) host.prepend(marker);
-        used.add(marker);
+        const title = app.leaderboardDecorations.titleFor(player, observation, invite, identity, i18n, assessment, totalLevel, maps.dataIndex, state, now);
+        const marker = cell.querySelector?.('.mwi-git-guild-marker[data-location="social"]') || null;
+        const markerSize = `${app.leaderboardDecorations.markerSizeForCell(host)}px`;
+        updates.push({ host, name, state, title, marker, markerSize });
       }
+    }
+    // Phase 2: apply only changed DOM writes.
+    const used = new Set();
+    for (const item of updates) {
+      let marker = item.marker;
+      if (!marker) marker = app.dom.element("span", {
+        className: "mwi-git-guild-marker mwi-git-guild-marker--social",
+        attributes: { role: "img", tabindex: "0" }
+      });
+      if (marker.dataset.location !== "social") marker.dataset.location = "social";
+      if (marker.dataset.playerName !== item.name) marker.dataset.playerName = item.name;
+      if (marker.dataset.state !== item.state) marker.dataset.state = item.state;
+      if (marker.dataset.tooltip !== item.title) marker.dataset.tooltip = item.title;
+      if (marker.hasAttribute("title")) marker.removeAttribute("title");
+      const ariaLabel = `${item.name}: ${item.title.replace(/\n/g, ", ")}`;
+      if (marker.getAttribute("aria-label") !== ariaLabel) marker.setAttribute("aria-label", ariaLabel);
+      app.leaderboardDecorations.setStyleIfChanged(marker, "--mwi-git-marker-size", item.markerSize);
+      app.profileNavigation?.bindMarker(marker, item.name, onOpenProfile);
+      if (!item.host.classList?.contains?.("mwi-git-marker-host--social")) {
+        item.host.classList?.add("mwi-git-marker-host--social");
+      }
+      if (item.host.firstChild !== marker) item.host.prepend(marker);
+      used.add(marker);
     }
     for (const marker of Array.from(root.document.querySelectorAll('.mwi-git-guild-marker[data-location="social"]'))) {
       if (!used.has(marker)) {
@@ -6099,7 +6846,7 @@
   function nodeHasName(node, name) {
     const normalized = app.core.normalizeName(name);
     if (!normalized) return false;
-    const fullText = app.core.normalizeName(node?.innerText || node?.textContent);
+    const fullText = app.core.normalizeName(node?.textContent ?? node?.innerText ?? "");
     if (fullText === normalized) return true;
     if (fullText.endsWith(normalized)) {
       const decoration = fullText.slice(0, -normalized.length);
@@ -6110,7 +6857,7 @@
       ...Array.from(node?.querySelectorAll?.("[data-name]") || []).map((child) => child.getAttribute("data-name")),
       ...Array.from(node?.querySelectorAll?.("*") || [])
         .filter((child) => !(child.children?.length > 0))
-        .map((child) => child.innerText || child.textContent)
+        .map((child) => child.textContent ?? child.innerText ?? "")
     ];
     return candidates.some((candidate) => app.core.normalizeName(candidate) === normalized);
   }
@@ -6150,14 +6897,28 @@
     let sending = null;
     let observer = null;
 
+    function hasReceivedPending() {
+      for (const entry of pending.values()) {
+        if (entry.received) return true;
+      }
+      return false;
+    }
+
+    function ensureObserver() {
+      if (observer) return;
+      observer = new root.MutationObserver(sweep);
+      observer.observe(root.document.documentElement, { childList: true, subtree: true, characterData: true });
+    }
+
     function forget(name) {
       const entry = pending.get(name);
       if (entry) root.clearTimeout(entry.timer);
       pending.delete(name);
-      if (!pending.size) { observer?.disconnect(); observer = null; }
+      if (!hasReceivedPending()) { observer?.disconnect(); observer = null; }
     }
 
     function sweep() {
+      if (!hasReceivedPending()) return;
       // Mutation observers run before paint. Use the native close control so
       // React also clears its modal state; never swallow the profile packet.
       for (const modal of root.document.querySelectorAll('[class*="SharableProfile_modalContainer__"]')) {
@@ -6179,10 +6940,6 @@
       query(name) {
         const normalized = app.core.normalizeName(name);
         if (!normalized || pending.has(normalized)) return false;
-        if (!observer) {
-          observer = new root.MutationObserver(sweep);
-          observer.observe(root.document.documentElement, { childList: true, subtree: true, characterData: true });
-        }
         pending.set(normalized, { received: false, timer: root.setTimeout(() => forget(normalized), app.config.profileTimeoutMs) });
         sending = normalized;
         try {
@@ -6204,6 +6961,7 @@
           const entry = pending.get(name);
           if (entry) {
             entry.received = true;
+            ensureObserver();
             // Adopted sockets may run the game listener before the bridge.
             Promise.resolve().then(sweep);
           }
@@ -6221,11 +6979,11 @@
     const playerName = typeof name === "string" ? name.trim() : "";
     if (!marker || !playerName || typeof onOpenProfile !== "function") return marker;
     markerBindings.set(marker, { playerName, onOpenProfile });
-    marker.dataset.playerName = playerName;
+    if (marker.dataset.playerName !== playerName) marker.dataset.playerName = playerName;
+    if (boundMarkers.has(marker)) return marker;
     marker.setAttribute("role", "button");
     marker.setAttribute("tabindex", "0");
     marker.setAttribute("aria-haspopup", "dialog");
-    if (boundMarkers.has(marker)) return marker;
 
     function activate(event) {
       if (event.type === "keydown" && !["Enter", " ", "Spacebar"].includes(event.key)) return;
@@ -6255,9 +7013,19 @@
   const MEMBER_HEADER = /^(成员|members?)(?:\s|\(|（|$)/i;
   const INVITED_LABELS = new Set(["已邀请", "invited"]);
   const CHARACTER_NAME_SELECTOR = '[class*="CharacterName_characterName__"]';
+  const sortedByNameCache = new WeakMap();
+
+  function sortedByNameEntries(byName) {
+    let entries = sortedByNameCache.get(byName);
+    if (!entries) {
+      entries = Array.from(byName.entries()).sort(([left], [right]) => right.length - left.length);
+      sortedByNameCache.set(byName, entries);
+    }
+    return entries;
+  }
 
   function normalizedText(node) {
-    return String(node?.innerText || node?.textContent || "").trim();
+    return String(node?.textContent ?? node?.innerText ?? "").trim();
   }
 
   function isGuildRosterTable(table) {
@@ -6283,15 +7051,13 @@
 
   function playerForCell(cell, maps) {
     const characterNode = cell?.querySelector?.(CHARACTER_NAME_SELECTOR);
-    const candidates = leafTextCandidates(characterNode || cell);
-    for (const candidate of candidates) {
-      const player = maps.byName.get(core.normalizeName(candidate));
+    const normalizedCandidates = leafTextCandidates(characterNode || cell).map(core.normalizeName);
+    for (const candidate of normalizedCandidates) {
+      const player = maps.byName.get(candidate);
       if (player) return player;
     }
-    const possible = Array.from(maps.byName.entries())
-      .sort(([left], [right]) => right.length - left.length);
-    for (const [normalizedName, player] of possible) {
-      if (candidates.some((candidate) => core.normalizeName(candidate).includes(normalizedName))) return player;
+    for (const [normalizedName, player] of sortedByNameEntries(maps.byName)) {
+      if (normalizedCandidates.some((candidate) => candidate.includes(normalizedName))) return player;
     }
     return null;
   }
@@ -6334,11 +7100,12 @@
           if (!elapsed) continue;
           let label = cell.querySelector?.(".mwi-git-invite-age") || null;
           if (!label) label = app.dom.element("time", { className: "mwi-git-invite-age" });
-          label.textContent = elapsed;
-          label.dateTime = startedAt;
-          label.title = `${i18n.t("inviteAttempt")} ${app.dom.formatDate(startedAt, i18n.language)}`;
-          label.setAttribute("aria-label", label.title);
-          cell.classList?.add("mwi-git-invite-age-cell");
+          const title = `${i18n.t("inviteAttempt")} ${app.dom.formatDate(startedAt, i18n.language)}`;
+          if (label.textContent !== elapsed) label.textContent = elapsed;
+          if (label.dateTime !== startedAt) label.dateTime = startedAt;
+          if (label.title !== title) label.title = title;
+          if (label.getAttribute?.("aria-label") !== title) label.setAttribute("aria-label", title);
+          if (!cell.classList?.contains?.("mwi-git-invite-age-cell")) cell.classList?.add("mwi-git-invite-age-cell");
           if (label.parentElement !== cell) cell.append(label);
           used.add(label);
         }
@@ -6373,10 +7140,31 @@
   const ACTIONS = new Set(["milking", "foraging", "woodcutting", "cheesesmithing", "crafting", "tailoring", "cooking", "brewing", "alchemy", "enhancing", "combat"]);
   const PRESENCE = new Map([["在线", "online"], ["online", "online"], ["离线", "offline"], ["offline", "offline"], ["隐藏", "hidden"], ["hidden", "hidden"]]);
   const text = (node) => app.guildRosterDecorations.normalizedText(node);
+  const playersByKeyCache = new WeakMap();
 
-  function visible(node) {
+  function playersByKey(players) {
+    if (!Array.isArray(players)) return new Map();
+    let map = playersByKeyCache.get(players);
+    if (!map) {
+      map = new Map(players.map((entry) => [entry.playerKey, entry]));
+      playersByKeyCache.set(players, map);
+    }
+    return map;
+  }
+
+  function uniquePlayersByName(players) {
+    const map = new Map();
+    for (const player of players || []) {
+      const normalized = core.normalizeName(player.currentName);
+      if (!normalized) continue;
+      map.set(normalized, map.has(normalized) ? null : player);
+    }
+    return map;
+  }
+
+  function visible(node, stopAt = null) {
     if (!node?.isConnected || !node.getClientRects().length) return false;
-    for (let current = node; current; current = current.parentElement) {
+    for (let current = node; current && current !== stopAt; current = current.parentElement) {
       if (current.hidden || current.getAttribute("aria-hidden") === "true") return false;
       const style = root.getComputedStyle(current);
       if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") return false;
@@ -6398,7 +7186,7 @@
     return { state: icons.length || text(cell) ? "unrecorded" : "none", actionType: null };
   }
 
-  function playerForCell(cell, players) {
+  function playerForCell(cell, playersOrMap) {
     const native = cell.querySelector('[class*="CharacterName_characterName__"]') || cell;
     const names = [];
     function visit(node) {
@@ -6413,25 +7201,30 @@
     visit(native);
     const named = native.matches?.("[data-name]") ? native : native.querySelector("[data-name]");
     const nativeName = named?.getAttribute("data-name") || native.querySelector('[class*="CharacterName_name__"]')?.textContent;
+    const targetName = core.normalizeName(nativeName) || names[0];
+    if (!targetName) return null;
     // The native name precedes decorative badge text. Never use substring or
     // historical-alias matching to assign persistent observations.
-    const matches = players.filter((player) => core.normalizeName(player.currentName) === (core.normalizeName(nativeName) || names[0]));
+    if (playersOrMap instanceof Map) return playersOrMap.get(targetName) || null;
+    const matches = (playersOrMap || []).filter((player) => core.normalizeName(player.currentName) === targetName);
     return matches.length === 1 ? matches[0] : null;
   }
 
   function collect(data, observedAt = new Date().toISOString()) {
     const readings = [];
+    let byName = null;
     for (const table of root.document.querySelectorAll("table")) {
       if (!app.guildRosterDecorations.isGuildRosterTable(table) || !visible(table)) continue;
       const headers = Array.from(table.tHead.rows[0].cells).map((cell) => text(cell).toLowerCase());
       const activityIndex = headers.findIndex((value) => ["活动", "activity"].includes(value));
       const presenceIndex = headers.findIndex((value) => ["状态", "status"].includes(value));
       if (activityIndex < 0 || presenceIndex < 0) continue;
+      byName ||= uniquePlayersByName(data.players);
       for (const body of table.tBodies) {
         for (const row of body.rows) {
-          if (!app.guildRosterDecorations.isInvitedRow(row) || !visible(row)) continue;
+          if (!app.guildRosterDecorations.isInvitedRow(row) || !visible(row, table)) continue;
           if (!row.cells[activityIndex] || !row.cells[presenceIndex]) continue;
-          const player = playerForCell(row.cells[0], data.players || []);
+          const player = playerForCell(row.cells[0], byName);
           if (!player) continue;
           const state = PRESENCE.get(text(row.cells[presenceIndex]).toLowerCase());
           if (!state) continue;
@@ -6447,12 +7240,12 @@
   }
 
   function observationFor(reading, data) {
-    const player = (data.players || []).find((entry) => entry.playerKey === reading.playerKey);
+    const player = playersByKey(data.players).get(reading.playerKey);
     if (!player) return null;
     const previous = core.dataIndex(data).observationLists.get(player.playerKey)?.find((event) => event.source === "guild_roster");
     if (previous && signature(reading) === signature({
-      activity: { state: previous.activitySnapshot.state, actionType: previous.presenceSnapshot.actionType },
-      presence: previous.presenceSnapshot.state
+      activity: { state: previous.activitySnapshot?.state ?? null, actionType: previous.presenceSnapshot?.actionType ?? null },
+      presence: previous.presenceSnapshot?.state ?? null
     })) return null;
     return {
       player: { ...player, lastSeenAt: reading.observedAt },
@@ -6671,6 +7464,9 @@
   const app = (root.MWIGuildInviteTracker = root.MWIGuildInviteTracker || {});
   const core = app.core;
   const timelineViews = new WeakMap();
+  const listRenderStates = new WeakMap();
+  const listSelectHandlers = new WeakMap();
+  const delegatedListContainers = new WeakSet();
   const TIMELINE_PAGE_SIZE = 100;
   const dom = app.dom;
 
@@ -6736,17 +7532,45 @@
     const observation = recorded ? index.observationLists.get(player.playerKey)?.find((event) =>
       core.nullableNumber(event.progressSnapshot?.metrics?.totalLevel) !== null
     ) : null;
+    const social = player.socialSnapshot;
+    const useSocial = Boolean(social && (!observation || Date.parse(social.observedAt) >= Date.parse(observation.viewedAt)));
     return dom.element("span", {
       className: "mwi-git-total-level",
       text: `${i18n.category("total_level")} ${recorded ? level : "—"}`,
-      title: recorded
-        ? `${i18n.t("viewed")} · ${dom.formatDate(observation?.viewedAt, i18n.language)}`
-        : i18n.t("activityUnrecorded")
+      title: !recorded
+        ? i18n.t("activityUnrecorded")
+        : useSocial
+          ? `${i18n.t("socialImportSource")} · ${dom.formatDate(social.observedAt, i18n.language)}`
+          : `${i18n.t("viewed")} · ${dom.formatDate(observation?.viewedAt, i18n.language)}`
+    });
+  }
+
+  function optionsSignature(options) {
+    if (!options) return "";
+    return [
+      options.followup || "all",
+      options.growthDays || "all",
+      options.guildDays || "all",
+      options.skill || "all",
+      options.minSkillLevel || "",
+      options.maxRank || "",
+      options.rankType || "all",
+      options.category || "all"
+    ].join("|");
+  }
+
+  function ensureListClickDelegation(container) {
+    if (delegatedListContainers.has(container)) return;
+    delegatedListContainers.add(container);
+    container.addEventListener("click", (event) => {
+      const button = event.target?.closest?.(".mwi-git-player");
+      if (!button || !container.contains?.(button)) return;
+      const key = button.dataset?.playerKey;
+      if (key) listSelectHandlers.get(container)?.(key);
     });
   }
 
   function renderPlayerList(container, data, options, selectedKey, i18n, onSelect, view = {}) {
-    dom.clear(container);
     const index = view.dataIndex || core.dataIndex(data);
     const invites = index.invites;
     const observations = index.observations;
@@ -6758,13 +7582,45 @@
       data.leaderboardEntries,
       index
     );
+    const identity = view.identity || null;
+    const optKey = optionsSignature(options);
+    listSelectHandlers.set(container, onSelect);
+    const useDelegation = typeof root.Element === "function" && container instanceof root.Element;
+    if (useDelegation) ensureListClickDelegation(container);
     if (!players.length) {
+      listRenderStates.delete(container);
+      dom.clear(container);
       container.append(dom.element("div", { className: "mwi-git-empty", text: i18n.t(data.players.length ? "clearFilterHint" : "emptyPlayers") }));
       return players;
     }
     const start = Math.max(0, Math.min(players.length, Number(view.start) || 0));
     const end = Math.max(start, Math.min(players.length, Number.isFinite(view.end) ? Number(view.end) : players.length));
     const rowHeight = Math.max(1, Number(view.rowHeight) || 49);
+    const previous = listRenderStates.get(container);
+    if (
+      previous &&
+      container.children?.length > 0 &&
+      previous.players === players &&
+      previous.start === start &&
+      previous.end === end &&
+      previous.data === data &&
+      previous.identity === identity &&
+      previous.language === i18n?.language &&
+      previous.optKey === optKey
+    ) {
+      if (previous.selectedKey !== selectedKey) {
+        for (const child of Array.from(container.children)) {
+          const key = child.dataset?.playerKey;
+          if (!key) continue;
+          if (key === previous.selectedKey) child.setAttribute("aria-selected", "false");
+          else if (key === selectedKey) child.setAttribute("aria-selected", "true");
+        }
+        previous.selectedKey = selectedKey;
+      }
+      return players;
+    }
+    dom.clear(container);
+    const now = Date.now();
     if (start > 0) container.append(spacer(start * rowHeight));
     for (const player of players.slice(start, end)) {
       const invite = invites.get(player.playerKey);
@@ -6775,11 +7631,11 @@
         player,
         index.observationLists.get(player.playerKey),
         data.leaderboardEntries,
-        Date.now(),
+        now,
         { dataIndex: index }
       );
       const indicatorState = app.leaderboardDecorations?.guildMarkerState
-        ? app.leaderboardDecorations.guildMarkerState(player, invite, view.identity || null, observation, assessment, index)
+        ? app.leaderboardDecorations.guildMarkerState(player, invite, identity, observation, assessment, index)
         : status;
       const button = dom.element("button", {
         className: "mwi-git-player",
@@ -6793,6 +7649,7 @@
           "data-profile-online": String(core.observationIndicatesOnline(observation))
         }
       });
+      button.dataset.playerKey = player.playerKey;
       const dot = dom.element("span", { className: "mwi-git-player-dot", attributes: { "aria-hidden": "true" } });
       dot.dataset.state = indicatorState;
       const copy = dom.element("span", { className: "mwi-git-player-copy" });
@@ -6805,7 +7662,7 @@
         ? `${guildLabel(player, i18n)} · ${playStatusLabel(player, observation, assessment, i18n)}`
         : guildLabel(player, i18n);
       if (player.socialSnapshot) metadata += ` · ${player.socialSnapshot.presence} · ${player.socialSnapshot.activity}`;
-      const match = core.recruitmentMatch(player, options, index);
+      const match = core.recruitmentMatch(player, options, index, now);
       if (match.matches && match.reasons.length) metadata = match.reasons.map((reason) => matchReason(reason, i18n)).join(" · ");
       if (indicatorState === "ironcow") metadata = `${i18n.t("ironCowCharacter")} · ${metadata}`;
       copy.append(headline, dom.element("span", {
@@ -6814,10 +7671,11 @@
         title: metadata
       }));
       button.append(dot, copy);
-      button.addEventListener("click", () => onSelect(player.playerKey));
+      if (!useDelegation) button.addEventListener("click", () => listSelectHandlers.get(container)?.(player.playerKey));
       container.append(button);
     }
     if (end < players.length) container.append(spacer((players.length - end) * rowHeight));
+    listRenderStates.set(container, { players, start, end, selectedKey, data, identity, language: i18n?.language, optKey });
     return players;
   }
 
@@ -6899,7 +7757,7 @@
         text: `${i18n.t("socialImportSource")} · ${social.presence} · ${social.activity} · ${dom.formatDate(social.observedAt, i18n.language)}`
       }));
     }
-    const followup = index.recruitment.get(player.playerKey)?.followup;
+    const followup = (core.recruitmentFor ? core.recruitmentFor(player, index) : index.recruitment?.get(player.playerKey))?.followup;
     if (followup && followup.state !== "never_invited") {
       title.append(dom.element("div", { className: "mwi-git-detail-followup", text: `${i18n.t("followupLabel")} · ${i18n.t(`followup_${followup.state}`)}${followup.at ? ` · ${dom.formatDate(followup.at, i18n.language)}` : ""}` }));
       if (followup.firstObservedAt) title.append(dom.element("div", { className: "mwi-git-detail-checked", text: `${i18n.t("firstObservedMember")} · ${dom.formatDate(followup.firstObservedAt, i18n.language)}` }));
@@ -6944,6 +7802,7 @@
       : { playerKey: player.playerKey, limit: TIMELINE_PAGE_SIZE };
     timelineViews.set(container, view);
     let rendered = 0;
+    const showProfileEvidence = Boolean(i18n.evidence?.({ source: "profile", kind: "metric", key: "totalExperience", delta: 1 }));
     function appendEvent(event) {
       const invite = event.timelineType === "invite";
       const leaderboard = event.timelineType === "leaderboard";
@@ -6956,19 +7815,22 @@
         dom.element("span", { text: invite ? i18n.t("inviteAttempt") : leaderboard ? i18n.t("leaderboardCaptured") : i18n.t(event.source === "guild_roster" ? "rosterObserved" : "viewed") }),
         dom.element("time", { className: "mwi-git-event-time", text: dom.formatDate(event.timelineAt, i18n.language) })
       );
-      const changeEvidence = event.previousObservation
-        ? core.profileEvidenceBetween(event.previousObservation, event).evidence
-        : [];
-      const detail = invite
-        ? `${i18n.t("outcome")}：${i18n.t(event.outcome)} · ${i18n.t(`followup_${core.inviteFollowup(player, profileEvents, event).state}`)}`
-        : leaderboard
-          ? [
-            i18n.leaderboardType(event.typeHrid),
-            i18n.category(event.categoryHrid),
-            `${i18n.t("rank")} ${event.rank ?? "—"}`,
-            event.value1 ?? "—"
-          ].filter((value) => value !== "").join(" · ")
-          : [observationDetail(event, i18n), changeEvidence.length ? i18n.evidence(changeEvidence[0]) : ""].filter(Boolean).join(" · ");
+      let detail;
+      if (invite) {
+        detail = `${i18n.t("outcome")}：${i18n.t(event.outcome)} · ${i18n.t(`followup_${core.inviteFollowup(player, profileEvents, event).state}`)}`;
+      } else if (leaderboard) {
+        detail = [
+          i18n.leaderboardType(event.typeHrid),
+          i18n.category(event.categoryHrid),
+          `${i18n.t("rank")} ${event.rank ?? "—"}`,
+          event.value1 ?? "—"
+        ].filter((value) => value !== "").join(" · ");
+      } else {
+        const changeEvidence = showProfileEvidence && event.previousObservation
+          ? core.profileEvidenceBetween(event.previousObservation, event).evidence
+          : [];
+        detail = [observationDetail(event, i18n), changeEvidence.length ? i18n.evidence(changeEvidence[0]) : ""].filter(Boolean).join(" · ");
+      }
       item.append(eventTitle, dom.element("div", { className: "mwi-git-event-detail", text: detail }));
       list.append(item);
     }
@@ -7097,8 +7959,10 @@
     element.append(heading, search, status, list, pagination, rules);
 
     function render() {
-      const rows = app.leaderboardDecorations.unqueriedPlayers(data, identity, search.value);
-      const total = app.leaderboardDecorations.unqueriedPlayers(data, identity).length;
+      const allRows = app.leaderboardDecorations.unqueriedPlayers(data, identity);
+      const total = allRows.length;
+      const needle = app.core.normalizeName(search.value);
+      const rows = needle ? allRows.filter((player) => player.normalizedName.includes(needle)) : allRows;
       page = Math.min(page, Math.max(0, Math.ceil(rows.length / PAGE_SIZE) - 1));
       const focusedName = root.document.activeElement?.dataset?.queryPlayer;
       const oldButtons = Array.from(list.querySelectorAll?.("button") || []);
@@ -7161,11 +8025,13 @@
           page = 0;
         }
         identity = nextIdentity;
-        for (const player of data.players || []) {
-          if ((!player.lastViewedAt && !player.profileNotFoundAt) || !pending.has(player.normalizedName)) continue;
-          root.clearTimeout(pending.get(player.normalizedName));
-          pending.delete(player.normalizedName);
-          if (player.lastViewedAt) onProfileLoaded(player);
+        if (pending.size) {
+          for (const player of data.players || []) {
+            if ((!player.lastViewedAt && !player.profileNotFoundAt) || !pending.has(player.normalizedName)) continue;
+            root.clearTimeout(pending.get(player.normalizedName));
+            pending.delete(player.normalizedName);
+            if (player.lastViewedAt) onProfileLoaded(player);
+          }
         }
         if (visible) render();
       },
@@ -7225,6 +8091,10 @@
     let timelineDirty = true;
     let renderPending = true;
     let scrollFrame = null;
+    let scrollFrameIsTimeout = false;
+    let lastCategoriesKey = null;
+    const toastTimers = new Set();
+    const activeToasts = new Set();
 
     app.styles.installStyles();
     const launcher = dom.element("button", {
@@ -7390,7 +8260,7 @@
       select.addEventListener("change", () => {
         settings[key] = select.value;
         if (key === "skill") controls.get("minSkillLevel").disabled = select.value === "all";
-        renderAfterFilterChange();
+        renderAfterFilterChange(true);
       });
       controls.set(key, select);
       const wrapper = dom.element("label", { className: "mwi-git-filter-field" });
@@ -7415,7 +8285,7 @@
         validation.hidden = valid;
         input.setAttribute("aria-invalid", String(!valid));
         input.setAttribute("aria-describedby", `mwi-git-${key}-error`);
-        renderAfterFilterChange();
+        renderAfterFilterChange(true);
       });
       const label = dom.element("label", { className: "mwi-git-filter-field" });
       label.append(dom.element("span", { text: i18n.t(key) }), input, validation);
@@ -7448,7 +8318,7 @@
       settings.sort = sort.value = "totalLevel";
       settings.direction = "desc";
       recruitment.open = true;
-      renderAfterFilterChange();
+      renderAfterFilterChange(true);
     });
     recentViewed.addEventListener("click", () => {
       resetFilters();
@@ -7457,9 +8327,9 @@
       selectedKey = null;
       playersDirty = true;
       if (collapsed.players) playersToggle.click();
-      renderAfterFilterChange();
+      renderAfterFilterChange(true);
     });
-    reset.addEventListener("click", () => { resetFilters(); renderAfterFilterChange(); });
+    reset.addEventListener("click", () => { resetFilters(); renderAfterFilterChange(true); });
     invitable.addEventListener("click", () => {
       resetFilters();
       settings.guildState = guildState.value = "none";
@@ -7471,7 +8341,7 @@
       selectedKey = null;
       playersDirty = true;
       if (collapsed.players) playersToggle.click();
-      renderAfterFilterChange();
+      renderAfterFilterChange(true);
     });
     const filterActions = dom.element("div", { className: "mwi-git-filter-actions" });
     filterActions.append(preset);
@@ -7561,7 +8431,13 @@
     function toast(message) {
       const node = dom.element("div", { className: "mwi-git-toast", text: message, attributes: { role: "status" } });
       root.document.body.append(node);
-      root.setTimeout(() => node.remove(), 3500);
+      activeToasts.add(node);
+      const timer = root.setTimeout(() => {
+        toastTimers.delete(timer);
+        activeToasts.delete(node);
+        node.remove();
+      }, 3500);
+      toastTimers.add(timer);
     }
 
     function selectedPlayer() {
@@ -7588,9 +8464,13 @@
       const categories = typeof i18n.sortCategories === "function"
         ? i18n.sortCategories(recordedCategories)
         : recordedCategories.sort();
+      const categoriesKey = categories.join("|");
       const previousCategory = settings.category;
-      category.replaceChildren(dom.element("option", { text: i18n.t("allCategories"), attributes: { value: "all" } }));
-      for (const value of categories) category.append(dom.element("option", { text: i18n.category(value), attributes: { value } }));
+      if (categoriesKey !== lastCategoriesKey) {
+        lastCategoriesKey = categoriesKey;
+        category.replaceChildren(dom.element("option", { text: i18n.t("allCategories"), attributes: { value: "all" } }));
+        for (const value of categories) category.append(dom.element("option", { text: i18n.category(value), attributes: { value } }));
+      }
       settings.category = categories.includes(previousCategory) ? previousCategory : "all";
       category.value = settings.category;
     }
@@ -7654,9 +8534,13 @@
       currentIndex = currentIndex || app.core.dataIndex(data);
       app.historyView.renderTimeline(detailContent, selectedPlayer(), data, i18n, async () => {
         if (!root.confirm(i18n.t("confirmDelete"))) return;
-        await controller.deletePlayer(selectedKey);
-        selectedKey = null;
-        await controller.refresh();
+        try {
+          await controller.deletePlayer(selectedKey);
+          selectedKey = null;
+          await controller.refresh();
+        } catch (error) {
+          console.error("[邀请助手] Delete player failed", error);
+        }
       }, (name) => {
         if (!controller.openProfile(name)) toast(i18n.t("profileUnavailable"));
       }, currentIndex, settings);
@@ -7680,8 +8564,9 @@
       if (nativeMode) panel.hidden = false;
       else backdrop.hidden = false;
       launcher.setAttribute("aria-expanded", "true");
-      render();
-      controller.refresh();
+      if (renderPending || playersDirty || timelineDirty) render();
+      else renderMetadata();
+      Promise.resolve(controller.refresh()).catch((error) => console.error("[邀请助手] Refresh failed", error));
       versionStatus.check();
       settingsButton.focus();
     }
@@ -7699,37 +8584,48 @@
     close.addEventListener("click", requestHide);
     backdrop.addEventListener("click", (event) => { if (event.target === backdrop) requestHide(); });
     backdrop.addEventListener("keydown", (event) => { if (event.key === "Escape") requestHide(); });
-    function renderAfterFilterChange() {
+    function renderAfterFilterChange(affectsTimeline = false) {
       latestQueryKey = null;
       updateQuickFilterState();
+      const previousSelected = selectedKey;
       playersDirty = true;
       renderPlayers({ refilter: true, resetScroll: true });
-      renderTimeline();
+      if (affectsTimeline || timelineDirty || selectedKey !== previousSelected) renderTimeline();
     }
-    search.addEventListener("input", () => { settings.query = search.value; renderAfterFilterChange(); });
-    guildState.addEventListener("change", () => { settings.guildState = guildState.value; renderAfterFilterChange(); });
-    activityState.addEventListener("change", () => { settings.activityState = activityState.value; renderAfterFilterChange(); });
-    engagementState.addEventListener("change", () => { settings.engagementState = engagementState.value; renderAfterFilterChange(); });
-    category.addEventListener("change", () => { settings.category = category.value; renderAfterFilterChange(); });
-    inviteOutcome.addEventListener("change", () => { settings.inviteOutcome = inviteOutcome.value; renderAfterFilterChange(); });
-    days.addEventListener("change", () => { settings.days = days.value; renderAfterFilterChange(); });
+    search.addEventListener("input", () => { settings.query = search.value; renderAfterFilterChange(false); });
+    guildState.addEventListener("change", () => { settings.guildState = guildState.value; renderAfterFilterChange(false); });
+    activityState.addEventListener("change", () => { settings.activityState = activityState.value; renderAfterFilterChange(false); });
+    engagementState.addEventListener("change", () => { settings.engagementState = engagementState.value; renderAfterFilterChange(false); });
+    category.addEventListener("change", () => { settings.category = category.value; renderAfterFilterChange(true); });
+    inviteOutcome.addEventListener("change", () => { settings.inviteOutcome = inviteOutcome.value; renderAfterFilterChange(false); });
+    days.addEventListener("change", () => { settings.days = days.value; renderAfterFilterChange(false); });
     sort.addEventListener("change", () => {
       settings.sort = sort.value;
       settings.direction = sort.value === "name" || sort.value === "rank" ? "asc" : "desc";
-      renderAfterFilterChange();
+      renderAfterFilterChange(false);
     });
     listPane.addEventListener("scroll", () => {
       if (!isOpen() || collapsed.players || scrollFrame !== null) return;
-      const schedule = typeof root.requestAnimationFrame === "function"
-        ? root.requestAnimationFrame.bind(root)
-        : (callback) => root.setTimeout(callback, 0);
-      scrollFrame = schedule(() => {
-        scrollFrame = null;
-        renderPlayers();
-      });
+      if (typeof root.requestAnimationFrame === "function") {
+        scrollFrameIsTimeout = false;
+        scrollFrame = root.requestAnimationFrame(() => {
+          scrollFrame = null;
+          renderPlayers();
+        });
+      } else {
+        scrollFrameIsTimeout = true;
+        scrollFrame = root.setTimeout(() => {
+          scrollFrame = null;
+          renderPlayers();
+        }, 0);
+      }
     });
-    exportJson.addEventListener("click", () => controller.exportJson());
-    exportCsv.addEventListener("click", () => controller.exportCsv());
+    exportJson.addEventListener("click", () => {
+      Promise.resolve(controller.exportJson()).catch((error) => console.error("[邀请助手] Export JSON failed", error));
+    });
+    exportCsv.addEventListener("click", () => {
+      Promise.resolve(controller.exportCsv()).catch((error) => console.error("[邀请助手] Export CSV failed", error));
+    });
     importJson.addEventListener("click", () => file.click());
     maintenance.addEventListener("click", async () => {
       maintenance.disabled = true;
@@ -7774,9 +8670,13 @@
     });
     clear.addEventListener("click", async () => {
       if (!root.confirm(i18n.t("confirmClear"))) return;
-      await controller.clear();
-      selectedKey = null;
-      await controller.refresh();
+      try {
+        await controller.clear();
+        selectedKey = null;
+        await controller.refresh();
+      } catch (error) {
+        console.error("[邀请助手] Clear failed", error);
+      }
     });
     function mount() {
       root.document.body.append(launcher, backdrop);
@@ -7813,7 +8713,9 @@
       launcher.hidden = true;
     }
     function setData(next) {
-      data = next || { players: [], profileObservations: [], inviteEvents: [], leaderboardCaptures: [], leaderboardEntries: [] };
+      const normalized = next || { players: [], profileObservations: [], inviteEvents: [], leaderboardCaptures: [], leaderboardEntries: [] };
+      if (normalized === data) return;
+      data = normalized;
       currentIndex = null;
       playersDirty = true;
       timelineDirty = true;
@@ -7829,6 +8731,15 @@
       render();
     }
     function destroy() {
+      if (scrollFrame !== null) {
+        if (scrollFrameIsTimeout) root.clearTimeout?.(scrollFrame);
+        else root.cancelAnimationFrame?.(scrollFrame);
+        scrollFrame = null;
+      }
+      for (const timer of toastTimers) root.clearTimeout?.(timer);
+      toastTimers.clear();
+      for (const node of activeToasts) node.remove();
+      activeToasts.clear();
       unqueried.destroy();
       versionStatus.destroy();
       launcher.remove();
@@ -7885,7 +8796,6 @@
 
 // ---- src/ui/planner-game-reader.js ----
 // Generated from the planning assistant's web/game-reader.js by scripts/sync-plugin-game-reader.mjs.
-/* eslint-disable no-unused-vars */
 (function () {
   "use strict";
   const userscriptPage = typeof unsafeWindow === "undefined" ? globalThis : unsafeWindow;
@@ -7908,6 +8818,55 @@
     }
     return result;
   }
+  var KNOWN_HRIDS = {},
+    UNIQUE_TO_BUFF = {};
+  for (const [u, k, base, step] of [
+    ["experience", "experience", 0.2, 0.005],
+    ["combat", "combat_drop_quantity", 0.2, 0.005],
+    ["gathering", "gathering_quantity", 0.2, 0.005],
+    ["production", "production_efficiency", 0.14, 0.003],
+    ["enhancing", "enhancing_speed", 0.2, 0.005]
+  ]) {
+    const hrid = (KNOWN_HRIDS[k] = "/community_buff_types/" + k);
+    UNIQUE_TO_BUFF["/buff_uniques/" + u + "_community_buff"] = { hrid, base, step };
+  }
+  var ALLOWED_SLOTS = new Set(
+    "head,body,legs,feet,hands,weapon,off_hand,pouch,back,neck,earrings,ring,charm".split(",")
+  );
+  var ks = new Set([...ALLOWED_SLOTS, "trinket"]);
+  var MONSTER_TAILS =
+    "cyclops,dryad,frost_sniper,giant_mantis,giant_scorpion,mimic,pyre_hunter,salamander,shadow_archer,siren".split(
+      ","
+    );
+  var upgradeFieldMap =
+    "damage:CombatDamage,attack_speed:AttackSpeed,cast_speed:CastSpeed,critical_rate:CriticalRate,experience:Experience"
+      .split(",")
+      .map((p) => {
+        const [k, f] = p.split(":");
+        return [k, "labyrinth" + f + "Level"];
+      });
+  var TIER_KEYS = "beginner,novice,adept,veteran,elite,champion".split(",");
+  var achTierSet = new Set(TIER_KEYS);
+  var achRe = /^\/buff_uniques\/achievement_(beginner|novice|adept|veteran|elite|champion)_/;
+  var shRe = /^\/guild_buffs\/([a-z0-9_]+)_(?:combat|skilling)$/;
+  var shaK = (() => {
+    const k = [];
+    for (let n = 2; k.length < 64; n++) {
+      let p = 1;
+      for (let d = 2; d * d <= n; d++)
+        if (n % d === 0) {
+          p = 0;
+          break;
+        }
+      if (p) k.push(Math.floor((Math.cbrt(n) % 1) * 4294967296));
+    }
+    return k;
+  })();
+  var mEnc = mEnc || null,
+    mFib = mFib || null,
+    mNod = mNod || null,
+    mPrf = mPrf || new Map();
+
   function plannerCharacterName(character) {
     return (
       [
@@ -7939,10 +8898,7 @@
     const host = String(location.hostname || "")
       .toLowerCase()
       .replace(/^www\./, "");
-    if (
-      location.protocol !== "https:" ||
-      !["milkywayidle.com", "milkywayidlecn.com", "test.milkywayidle.com", "test.milkywayidlecn.com"].includes(host)
-    )
+    if (location.protocol !== "https:" || !/^(?:test\.)?milkywayidle(?:cn)?\.com$/.test(host))
       throw Error(english ? "Open this bookmark on a Milky Way Idle game page." : "请在银河奶牛游戏页面读取。");
     const doc = pageWindow.document || document;
     const characterOf = (s) => s?.character ?? s?.characterDTO ?? s?.characterInfo;
@@ -7957,12 +8913,26 @@
         : null;
     };
     let state;
-    for (const node of doc.querySelectorAll('[class*="GamePage_gamePage"], [class^="GamePage"]')) {
-      for (let f of gameFibers(node)) {
-        for (let depth = 0; f && depth < 64; depth++, f = f.return) if ((state = valid(f))) break;
+    const cf = mFib?.deref?.();
+    if (cf && !(mNod?.deref?.()?.isConnected === true && (state = valid(cf)))) mFib = mNod = null;
+    const cache = (f, n) => {
+      if (typeof WeakRef < "u" && n?.isConnected === true) {
+        mFib = new WeakRef(f);
+        mNod = new WeakRef(n);
+      }
+    };
+    if (!state) {
+      for (const node of doc.querySelectorAll('[class*="GamePage_gamePage"], [class^="GamePage"]')) {
+        for (let f of gameFibers(node)) {
+          for (let depth = 0; f && depth < 64; depth++, f = f.return)
+            if ((state = valid(f))) {
+              cache(f, node);
+              break;
+            }
+          if (state) break;
+        }
         if (state) break;
       }
-      if (state) break;
     }
     for (const game of state ? [] : [pageWindow.mwiHelper?.game, pageWindow.mwi?.game]) {
       state = valid({ stateNode: { state: game?.state ?? game } });
@@ -7975,17 +8945,23 @@
       const queue = [
         ...gameFibers(root),
         rawRoot?._reactRootContainer,
-        rawRoot?._reactRootContainer?._internalRoot,
-        ...Array.from(doc.querySelectorAll("div"), (el) => (el?.wrappedJSObject || el)?._reactRootContainer).filter(
-          Boolean
-        )
-      ];
-      while (queue.length && seen.size < 50000) {
-        const f = queue.pop();
+        rawRoot?._reactRootContainer?._internalRoot
+      ].filter(Boolean);
+      if (!queue.length && doc.querySelectorAll) {
+        for (const el of doc.querySelectorAll("div")) {
+          const c = (el?.wrappedJSObject || el)?._reactRootContainer;
+          if (c) queue.push(c);
+        }
+      }
+      for (let i = 0; i < queue.length && seen.size < 50000; i++) {
+        const f = queue[i];
         if (!f || seen.has(f)) continue;
         seen.add(f);
-        if ((state = valid(f))) break;
-        queue.push(f.child, f.sibling, f.current, f.stateNode?.current);
+        if ((state = valid(f))) {
+          cache(f, root);
+          break;
+        }
+        for (const n of [f.child, f.sibling, f.current, f.stateNode?.current]) if (n) queue.push(n);
       }
     }
     if (!state)
@@ -8020,20 +8996,6 @@
       if (typeof v === "number" && Number.isFinite(v)) return v;
       if (typeof v === "string" && /^\d+(?:\.\d+)?$/.test(v.trim())) return Number(v.trim());
       return null;
-    };
-    const KNOWN_HRIDS = {
-      experience: "/community_buff_types/experience",
-      combat_drop_quantity: "/community_buff_types/combat_drop_quantity",
-      gathering_quantity: "/community_buff_types/gathering_quantity",
-      production_efficiency: "/community_buff_types/production_efficiency",
-      enhancing_speed: "/community_buff_types/enhancing_speed"
-    };
-    const UNIQUE_TO_BUFF = {
-      "/buff_uniques/experience_community_buff": { hrid: KNOWN_HRIDS.experience, base: 0.2, step: 0.005 },
-      "/buff_uniques/combat_community_buff": { hrid: KNOWN_HRIDS.combat_drop_quantity, base: 0.2, step: 0.005 },
-      "/buff_uniques/gathering_community_buff": { hrid: KNOWN_HRIDS.gathering_quantity, base: 0.2, step: 0.005 },
-      "/buff_uniques/production_community_buff": { hrid: KNOWN_HRIDS.production_efficiency, base: 0.14, step: 0.003 },
-      "/buff_uniques/enhancing_community_buff": { hrid: KNOWN_HRIDS.enhancing_speed, base: 0.2, step: 0.005 }
     };
     const byHrid = new Map();
     const record = (rawHrid, level, expireTime = null) => {
@@ -8071,7 +9033,8 @@
       }
     }
 
-    const actMap = state?.communityActionTypeBuffsMap || state?.communityActionTypeBuffs;
+    const actMap =
+      state?.communityActionTypeBuffsDict || state?.communityActionTypeBuffsMap || state?.communityActionTypeBuffs;
     if (actMap) {
       for (const [, list] of gameEntries(actMap, true)) {
         for (const b of Array.isArray(list) ? list : []) {
@@ -8092,13 +9055,11 @@
     }
 
     let mooPass = null;
-    const mpMap = state?.mooPassActionTypeBuffsMap || state?.mooPassBuffsMap;
-    if (mpMap != null) {
-      const vals = gameEntries(mpMap, true).map(([, v]) => v);
-      mooPass = vals.some((list) => Array.isArray(list) && list.length > 0);
-    }
+    const mpMap = state?.mooPassActionTypeBuffsDict || state?.mooPassActionTypeBuffsMap || state?.mooPassBuffsMap;
+    if (mpMap != null) mooPass = gameEntries(mpMap, true).some(([, v]) => Array.isArray(v) && v.length > 0);
+    if (mooPass === null && Array.isArray(state?.mooPassBuffs)) mooPass = state.mooPassBuffs.length > 0;
     if (mooPass === null) {
-      for (const src of [state, character, state?.user, state?.account]) {
+      for (const src of [state, state?.characterInfo, character, state?.user, state?.account]) {
         const exp = src?.mooPassExpireTime || src?.mooPassExpiresAt;
         if (typeof exp === "string" && exp) {
           const ts = Date.parse(exp);
@@ -8113,15 +9074,14 @@
       }
     }
 
-    if (
-      (byHrid.size === 0 || mooPass === null) &&
-      typeof document !== "undefined" &&
-      typeof document.querySelectorAll === "function"
-    ) {
-      const icons = document.querySelectorAll("svg use[href], svg use[xlink\\:href]") || [];
+    const doc = pageWindow.document || (typeof document < "u" ? document : null);
+    if ((byHrid.size === 0 || mooPass === null) && doc?.querySelectorAll) {
+      const icons =
+        doc.querySelectorAll('[class*="Header_"] svg use,[class*="Buff"] svg use,[class*="buff"] svg use') || [];
       for (const useEl of icons) {
         if (typeof useEl?.getAttribute !== "function") continue;
         const href = String(useEl.getAttribute("href") || useEl.getAttribute("xlink:href") || "");
+        if (!href) continue;
         const container =
           (typeof useEl.closest === "function" &&
             useEl.closest('[class*="Buff"], [class*="buff"], [class*="Header_"]')) ||
@@ -8247,9 +9207,6 @@
     if (!source || typeof source !== "object") return undefined;
     const ca = "/action_types/combat";
     const lv = new Map((abilities || []).map((r) => [r.abilityHrid, r.level]));
-    const ks = new Set(
-      "head,body,legs,feet,hands,weapon,off_hand,pouch,back,neck,earrings,ring,charm,trinket".split(",")
-    );
     const best = new Map();
     for (const { itemHrid: h, itemLocationHrid: l, enhancementLevel: e, count: c } of items) {
       if (c > 0 && !String(l).includes("market")) best.set(h, Math.max(best.get(h) || 0, e || 0));
@@ -8266,7 +9223,7 @@
     const rr = gameEntries(source),
       doc = pageWindow.document || document,
       da = "data-loadout-id";
-    const dm = !rr.some(([, e]) => ord(e) !== undefined) && doc?.querySelectorAll ? new Map() : null;
+    const dm = rr.length > 1 && !rr.some(([, e]) => ord(e) !== undefined) && doc?.querySelectorAll ? new Map() : null;
     if (dm)
       for (const el of doc.querySelectorAll("[" + da + "]")) {
         const i = +(el.getAttribute?.(da) ?? el.dataset?.loadoutId);
@@ -8335,13 +9292,6 @@
   }
 
   function extractLabyrinthProfile(state, character, items, abilities) {
-    const MONSTER_TAILS =
-      "cyclops,dryad,frost_sniper,giant_mantis,giant_scorpion,mimic,pyre_hunter,salamander,shadow_archer,siren".split(
-        ","
-      );
-    const ALLOWED_SLOTS = new Set(
-      "head,body,legs,feet,hands,weapon,off_hand,pouch,back,neck,earrings,ring,charm".split(",")
-    );
     const num = (v) => {
       if (typeof v === "number" && Number.isFinite(v)) return v;
       if (typeof v === "string" && /^[+-]?\d+(?:\.\d+)?$/.test(v.trim())) return Number(v.trim());
@@ -8372,13 +9322,6 @@
       critical_rate: 0,
       experience: 0
     };
-    const upgradeFieldMap = [
-      ["damage", "labyrinthCombatDamageLevel"],
-      ["attack_speed", "labyrinthAttackSpeedLevel"],
-      ["cast_speed", "labyrinthCastSpeedLevel"],
-      ["critical_rate", "labyrinthCriticalRateLevel"],
-      ["experience", "labyrinthExperienceLevel"]
-    ];
     for (const [key, field] of upgradeFieldMap) {
       const val = clampUpgrade(info?.[field] ?? character?.[field]);
       if (val !== null) {
@@ -8409,7 +9352,7 @@
     let coffeeCrate = "";
     let foodCrate = "";
     let cratesDetected = false;
-    if (!runActive && hasSettingCrates) {
+    if (hasSettingCrates && (!runActive || !hasLabCrates)) {
       coffeeCrate = String(setting.labyrinthCoffeeCrateHrid || "");
       foodCrate = String(setting.labyrinthFoodCrateHrid || "");
       cratesDetected = true;
@@ -8419,18 +9362,13 @@
       foodCrate = String(lab.foodCrateItemHrid || "");
       cratesDetected = true;
       if (coffeeCrate || foodCrate) detected = true;
-    } else if (hasSettingCrates) {
-      coffeeCrate = String(setting.labyrinthCoffeeCrateHrid || "");
-      foodCrate = String(setting.labyrinthFoodCrateHrid || "");
-      cratesDetected = true;
-      detected = true;
     }
     const crates = { coffee: coffeeCrate, food: foodCrate };
 
     const maxEnhByItem = new Map();
     for (const it of Array.isArray(items) ? items : []) {
-      if (!it?.itemHrid || !(Number(it.count) > 0)) continue;
-      const enh = Math.max(0, Math.floor(Number(it.enhancementLevel || 0)));
+      if (!it?.itemHrid || !(Number(it.count) > 0) || String(it.itemLocationHrid || "").includes("market")) continue;
+      const enh = Math.max(0, Math.min(20, Math.floor(Number(it.enhancementLevel || 0))));
       const prev = maxEnhByItem.get(it.itemHrid);
       if (prev === undefined || enh > prev) maxEnhByItem.set(it.itemHrid, enh);
     }
@@ -8465,6 +9403,7 @@
     const skipThresholds = {};
 
     if (setting) {
+      let curAb = null;
       for (const tail of MONSTER_TAILS) {
         const monsterHrid = "/monsters/" + tail;
         const suffix = toPascal(tail);
@@ -8487,6 +9426,7 @@
         detected = true;
         if (!rawLoadout) continue;
         const equipment = {};
+        let th = false;
         for (const [locKey, rawRef] of gameEntries(rawLoadout.wearableMap, true)) {
           const parsed = parseGameWearable(rawRef);
           if (!parsed || typeof parsed.itemHrid !== "string" || !parsed.itemHrid) continue;
@@ -8495,23 +9435,35 @@
             .replace(/^\/item_locations\//, "")
             .replace(/^\/equipment_types\//, "");
           const slot = rawSlot === "main_hand" || rawSlot === "two_hand" ? "weapon" : rawSlot;
-          if (!ALLOWED_SLOTS.has(slot)) continue;
+          if (!ALLOWED_SLOTS.has(slot) || (slot === "weapon" && th)) continue;
           const enh = rawLoadout.useExactEnhancement
             ? parsed.enhancementLevel
             : (maxEnhByItem.get(parsed.itemHrid) ?? parsed.enhancementLevel);
-          equipment[slot] = { itemHrid: parsed.itemHrid, enhancementLevel: Math.max(0, Math.floor(enh)) };
+          equipment[slot] = { itemHrid: parsed.itemHrid, enhancementLevel: Math.max(0, Math.min(20, Math.floor(enh))) };
+          if (rawSlot === "two_hand") th = true;
         }
-        const abMap = rawLoadout.abilityMap || {};
+        if (th) delete equipment.off_hand;
+        const rawAbMap = rawLoadout.abilityMap || {};
+        const useCurrentAbilities = rawLoadout.actionTypeHrid === "" && gameEntries(rawAbMap, true).length === 0;
+        if (useCurrentAbilities && !curAb) {
+          curAb = {};
+          const rawCur = state?.characterAbilityMap ?? state?.characterAbilityDict ?? state?.characterAbilities;
+          for (const [, v] of gameEntries(rawCur, true)) {
+            const sn = Number(v?.slotNumber || 0);
+            if (sn >= 1 && sn <= 5 && v?.abilityHrid) curAb[sn] = String(v.abilityHrid);
+          }
+        }
+        const abMap = useCurrentAbilities ? curAb : rawAbMap;
         const abList = [];
         for (let slot = 1; slot <= 5; slot += 1) {
-          const abHrid = String(abMap[slot] || abMap[String(slot)] || "");
+          const abHrid = String(gameEntry(abMap, slot) || "");
           if (!abHrid) {
             abList.push({ abilityHrid: "", level: 1 });
           } else {
             abList.push({ abilityHrid: abHrid, level: abilityLevelByHrid.get(abHrid) || 1 });
           }
         }
-        const rawTrigMap = rawLoadout.abilityCombatTriggersMap;
+        const rawTrigMap = useCurrentAbilities ? null : rawLoadout.abilityCombatTriggersMap;
         const rawTrigEntries = gameEntries(rawTrigMap, true);
         const triggerMap = {};
         if (rawTrigEntries.length > 0) {
@@ -8557,7 +9509,6 @@
   }
 
   function extractCharacterAchievements(state, character) {
-    const TIER_KEYS = ["beginner", "novice", "adept", "veteran", "elite", "champion"];
     const achievements = {};
     const achievementTiers = {};
     let foundAnySource = false;
@@ -8570,6 +9521,8 @@
       state?.achievementMap,
       character?.achievements
     ];
+    const isDone = (o) =>
+      o?.isCompleted === true || o?.completed === true || Boolean(o?.completedTime || o?.completedAt);
     for (const src of sources) {
       if (!src) continue;
       foundAnySource = true;
@@ -8579,9 +9532,7 @@
             achievements[item] = true;
           } else if (item && typeof item === "object") {
             const hrid = String(item.achievementHrid || item.hrid || "");
-            const done =
-              item.isCompleted === true || item.completed === true || Boolean(item.completedTime || item.completedAt);
-            if (hrid.startsWith("/achievements/") && done) achievements[hrid] = true;
+            if (hrid.startsWith("/achievements/") && isDone(item)) achievements[hrid] = true;
           }
         }
       } else {
@@ -8590,8 +9541,7 @@
             if (String(k).startsWith("/achievements/")) achievements[String(k)] = true;
           } else if (v && typeof v === "object") {
             const hrid = String(v.achievementHrid || v.hrid || k || "");
-            const done = v.isCompleted === true || v.completed === true || Boolean(v.completedTime || v.completedAt);
-            if (hrid.startsWith("/achievements/") && done) achievements[hrid] = true;
+            if (hrid.startsWith("/achievements/") && isDone(v)) achievements[hrid] = true;
           }
         }
       }
@@ -8604,7 +9554,7 @@
       for (const [, list] of gameEntries(buffMap, true)) {
         for (const b of Array.isArray(list) ? list : []) {
           const u = String(b?.uniqueHrid || "");
-          const m = u.match(/^\/buff_uniques\/achievement_(beginner|novice|adept|veteran|elite|champion)_/);
+          const m = achRe.exec(u);
           if (m) achievementTiers[m[1]] = true;
         }
       }
@@ -8618,7 +9568,7 @@
         const tail = String(v?.achievementTierHrid || v?.tierHrid || k || "")
           .replace(/^\/achievement_tiers\//, "")
           .toLowerCase();
-        if (!TIER_KEYS.includes(tail)) continue;
+        if (!achTierSet.has(tail)) continue;
         if (v === true || v === 1 || v?.isCompleted === true || v?.completed === true || v?.enabled === true) {
           achievementTiers[tail] = true;
         }
@@ -8637,23 +9587,14 @@
   function mwiSha256Hex(input) {
     const str = String(input ?? "");
     let bytes;
-    if (typeof TextEncoder === "function") {
-      bytes = new TextEncoder().encode(str);
+    if (typeof TextEncoder < "u") {
+      bytes = (mEnc || (mEnc = new TextEncoder())).encode(str);
     } else {
       const utf8 = unescape(encodeURIComponent(str));
       bytes = new Uint8Array(utf8.length);
       for (let i = 0; i < utf8.length; i++) bytes[i] = utf8.charCodeAt(i);
     }
-    const K = [
-      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
-      0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-      0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
-      0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-      0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
-      0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-      0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-      0xc67178f2
-    ];
+    const K = shaK;
     let h0 = 0x6a09e667,
       h1 = 0xbb67ae85,
       h2 = 0x3c6ef372,
@@ -8732,7 +9673,13 @@
     }
     const env = host.startsWith("test.") ? "test" : "live";
     const scope = account ? "account-proof-v1|" + env : "owner-proof-v1|" + env + "|" + charId;
-    return "v1:" + mwiSha256Hex("mwi-" + scope + "|" + userId + "|" + userCreatedAt);
+    const ck = scope + "|" + userId + "|" + userCreatedAt,
+      hit = mPrf.get(ck);
+    if (hit) return hit;
+    const p = "v1:" + mwiSha256Hex("mwi-" + ck);
+    if (mPrf.size >= 32) mPrf.delete(mPrf.keys().next().value);
+    mPrf.set(ck, p);
+    return p;
   }
 
   function capturePlannerCharacter(lang, game = findMwiGameState(lang)) {
@@ -8753,18 +9700,9 @@
     }
     let buffs;
     for (const source of [state, character, state.guild]) {
-      for (const k of [
-        "characterGuildBuffMap",
-        "characterGuildBuffDict",
-        "characterGuildBuffs",
-        "characterGuildBuffLevelMap",
-        "characterGuildBuffLevelDict",
-        "guildBuffLevelMap",
-        "guildBuffLevelDict",
-        "guildBuffLevels",
-        "guildBuffMap",
-        "guildBuffDict"
-      ])
+      for (const k of "characterGuildBuffMap,characterGuildBuffDict,characterGuildBuffs,characterGuildBuffLevelMap,characterGuildBuffLevelDict,guildBuffLevelMap,guildBuffLevelDict,guildBuffLevels,guildBuffMap,guildBuffDict".split(
+        ","
+      ))
         if (source?.[k] != null) {
           buffs = source[k];
           break;
@@ -8830,6 +9768,8 @@
       cleanedGameMode === "standard" || cleanedGameMode === "ironcow" || cleanedGameMode === "legacy_ironcow"
         ? cleanedGameMode
         : null;
+    const gb = state.guildBuildingLevelDict ?? state.guildBuildingLevelMap,
+      hasGb = hasGameEntries(gb);
     return {
       schema: "mwi-planner-character-v1",
       server: "api." + host,
@@ -8848,7 +9788,15 @@
       ...(currentCombat ? { currentCombat } : {}),
       abilities,
       rooms: levels(state.characterHouseRoomDict ?? state.characterHouseRoomMap, "houseRoomHrid"),
-      shrines: levels(buffs ?? ([null, 0].includes(character.guildId) ? [] : null), "guildBuffHrid"),
+      shrines: [null, 0].includes(character.guildId)
+        ? []
+        : (levels(buffs ?? null, "guildBuffHrid")?.map((r) => {
+            const m = hasGb && shRe.exec(r.guildBuffHrid || "");
+            if (!m) return r;
+            const rc = gameEntry(gb, "/guild_shrines/" + m[1]);
+            const cap = number(typeof rc === "object" && rc !== null ? (rc.level ?? rc.currentLevel) : rc);
+            return { ...r, level: Math.min(r.level || 0, Math.max(0, Math.floor(cap ?? 0))) };
+          }) ?? null),
       ...(ach ? { achievements: ach.achievements, achievementTiers: ach.achievementTiers } : {}),
       communityBuffs: extractLiveCommunityBuffs(state, character),
       ...(labyrinth ? { labyrinth } : {})
@@ -9036,7 +9984,15 @@
     const worn = Object.fromEntries(items.map((i) => [i.itemLocationHrid, i]));
     const equipment =
       extractGameLoadouts(
-        { 1: { name: "1", actionTypeHrid: "/action_types/combat", wearableMap: worn, useExactEnhancement: true } },
+        {
+          1: {
+            name: "1",
+            ordinal: 0,
+            actionTypeHrid: "/action_types/combat",
+            wearableMap: worn,
+            useExactEnhancement: true
+          }
+        },
         [],
         []
       )?.[0]?.equipment || {};
@@ -9166,101 +10122,6 @@
     return { ...meta, player };
   }
 
-  function findMwiAccountState(host = location.hostname) {
-    const cleanHost = String(host || location.hostname || "")
-      .toLowerCase()
-      .replace(/^www\./, "");
-    const root = (pageWindow.document || document).getElementById("root");
-    const start =
-      root && Object.keys(root).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
-    const queue = start ? [root[start]] : [];
-    const seen = new Set();
-    let user = null;
-    let characters = null;
-    const pickUser = (obj) => {
-      const u = obj?.user;
-      if (
-        u &&
-        typeof u === "object" &&
-        Number.isSafeInteger(Number(u.id)) &&
-        Number(u.id) > 0 &&
-        typeof u.createdAt === "string" &&
-        u.createdAt.trim()
-      )
-        return u;
-      return null;
-    };
-    const pickChars = (obj) => {
-      for (const key of ["characters", "characterList", "accountCharacters"]) {
-        const list = obj?.[key];
-        if (!Array.isArray(list) || !list.length) continue;
-        const valid = list.filter(
-          (c) => c && typeof c === "object" && Number.isSafeInteger(Number(c.id)) && Number(c.id) > 0
-        );
-        if (valid.length) return valid;
-      }
-      return null;
-    };
-    while (queue.length && seen.size < 2500 && (!user || !characters)) {
-      const f = queue.pop();
-      if (!f || seen.has(f)) continue;
-      seen.add(f);
-      for (const bag of [f.stateNode?.state, f.stateNode?.props, f.memoizedProps, f.memoizedState]) {
-        if (!bag || typeof bag !== "object") continue;
-        if (!user) user = pickUser(bag);
-        if (!characters) characters = pickChars(bag);
-        if (bag.memoizedState && typeof bag.memoizedState === "object") {
-          if (!user) user = pickUser(bag.memoizedState);
-          if (!characters) characters = pickChars(bag.memoizedState);
-        }
-      }
-      queue.push(f.child, f.sibling, f.current, f.stateNode?.current);
-    }
-    return user ? { host: cleanHost, user, characters } : null;
-  }
-
-  // Observe /characterSelect (or /v1/characters) to bind all characters on the same account.
-  async function plannerCharacterSelectProofs(host = location.hostname, fetchCharacters = globalThis.fetch) {
-    const account = findMwiAccountState(host);
-    if (!account?.user?.createdAt) return null;
-    const userId = Number(account.user.id);
-    let chars = Array.isArray(account.characters) ? account.characters : [];
-    if (!chars.length && fetchCharacters) {
-      const test = account.host.startsWith("test.");
-      const domain = account.host.replace(/^test\./, "");
-      const response = await fetchCharacters("https://" + (test ? "api-test." : "api.") + domain + "/v1/characters", {
-        credentials: "include"
-      });
-      if (response.ok) {
-        const body = await response.json();
-        if (Array.isArray(body?.characters)) chars = body.characters;
-      }
-    }
-    const valid = chars
-      .filter((c) => {
-        const id = Number(c?.id);
-        const uid = c?.userID ?? c?.userId;
-        return Number.isSafeInteger(id) && id > 0 && (!uid || Number(uid) === userId);
-      })
-      .slice(0, 4);
-    if (!valid.length) return null;
-    const state = { user: account.user };
-    const accountProof = computeOwnerProof(account.host, state, { id: Number(valid[0].id), userID: userId }, true);
-    if (!accountProof) return null;
-    const proofs = Object.fromEntries(
-      valid
-        .map((c) => [Number(c.id), computeOwnerProof(account.host, state, { id: Number(c.id), userID: userId })])
-        .filter(([, proof]) => Boolean(proof))
-    );
-    if (!Object.keys(proofs).length) return null;
-    return {
-      accountProof,
-      proofs,
-      env: account.host.startsWith("test.") ? "test" : "live",
-      characterIds: Object.keys(proofs).map(Number)
-    };
-  }
-
   // Only the game's own character-selection endpoint is used for legacy account verification.
   async function plannerSiblingProofs(game, fetchCharacters = globalThis.fetch) {
     if (!fetchCharacters || !game.state.user?.createdAt) return {};
@@ -9278,332 +10139,6 @@
         .filter((c) => Number.isSafeInteger(c.id) && c.id > 0)
         .map((c) => [c.id, computeOwnerProof(game.host, game.state, { ...game.character, id: c.id })])
     );
-  }
-
-  const PLANNER_COMBAT_ACTION_RE = /^\/actions\/combat\/[a-z0-9_]+$/;
-  const PLANNER_COMBAT_SLOTS = new Set([
-    "head",
-    "body",
-    "legs",
-    "feet",
-    "hands",
-    "weapon",
-    "off_hand",
-    "pouch",
-    "back",
-    "neck",
-    "earrings",
-    "ring",
-    "charm",
-    "trinket"
-  ]);
-  const PLANNER_COMBAT_SKILLS = new Set(["stamina", "intelligence", "attack", "melee", "defense", "ranged", "magic"]);
-
-  function plannerNormalizeTier(raw) {
-    if (raw == null || raw === "") return null;
-    const n = Number(raw);
-    return Number.isInteger(n) && n >= 0 && n <= 5 ? n : null;
-  }
-
-  function plannerExtractBattleUnits(players) {
-    const list = Array.isArray(players) ? players : gameEntries(players).map(([, v]) => v);
-    const out = [];
-    for (const unit of list) {
-      if (!unit || typeof unit !== "object") continue;
-      const cid = Number(unit.character?.id ?? unit.characterId ?? unit.characterID ?? unit.id);
-      const name = plannerCharacterName(unit.character || unit);
-      if (!(Number.isSafeInteger(cid) && cid > 0) && !name) continue;
-      const maxHp = Math.floor(Number(unit.maxHitpoints ?? unit.combatDetails?.maxHitpoints));
-      const maxMp = Math.floor(Number(unit.maxManapoints ?? unit.combatDetails?.maxManapoints));
-      const combatLevel = Math.floor(Number(unit.combatDetails?.combatStats?.combatLevel ?? unit.combatLevel));
-      const rawAbilities = Array.isArray(unit.combatAbilities) ? unit.combatAbilities : unit.abilities;
-      const abilities = Array.isArray(rawAbilities)
-        ? rawAbilities
-            .map((a) => {
-              const hrid = typeof a === "string" ? a : a?.abilityHrid;
-              if (typeof hrid !== "string" || !hrid.startsWith("/abilities/")) return null;
-              const lv = Math.floor(Number(a?.level));
-              return Number.isFinite(lv) && lv > 0 ? { abilityHrid: hrid, level: lv } : { abilityHrid: hrid };
-            })
-            .filter(Boolean)
-            .slice(0, 5)
-        : [];
-      out.push({
-        ...(Number.isSafeInteger(cid) && cid > 0 ? { characterId: cid } : {}),
-        ...(name ? { name } : {}),
-        ...(Number.isFinite(maxHp) && maxHp > 0 ? { maxHitpoints: maxHp } : {}),
-        ...(Number.isFinite(maxMp) && maxMp > 0 ? { maxManapoints: maxMp } : {}),
-        ...(Number.isFinite(combatLevel) && combatLevel > 0 ? { combatLevel } : {}),
-        ...(abilities.length ? { abilities } : {})
-      });
-    }
-    return out;
-  }
-
-  function plannerActiveCombatAction(game, recentActions) {
-    const sources = [
-      game?.state?.characterActions,
-      recentActions,
-      game?.state?.currentActions,
-      game?.state?.currentAction ? [game.state.currentAction] : null
-    ];
-    for (const src of sources) {
-      const rows = Array.isArray(src) ? src : gameEntries(src).map(([, v]) => v);
-      const active = rows.find((row) => row && typeof row === "object" && row.isDone !== true);
-      if (!active) continue;
-      const actionHrid = typeof active.actionHrid === "string" ? active.actionHrid : "";
-      if (!PLANNER_COMBAT_ACTION_RE.test(actionHrid)) return null;
-      const difficultyTier = plannerNormalizeTier(active.difficultyTier ?? active.tier);
-      const partyId = Number(active.partyId ?? active.partyID ?? 0);
-      return {
-        actionHrid,
-        difficultyTier,
-        partyId: Number.isSafeInteger(partyId) && partyId > 0 ? partyId : 0
-      };
-    }
-    return null;
-  }
-
-  // Only returns a result when the player has genuinely started combat (never idle or draft party lobby).
-  function plannerActiveCombat(game, { battleEvent = null, recentActions = null, partyInfo = undefined } = {}) {
-    if (!game?.character?.id) return null;
-    const ownerId = Number(game.character.id);
-    const ownerName = plannerCharacterName(game.character);
-    const info = partyInfo !== undefined ? partyInfo : plannerPartyInfo(game);
-    const party = info ? plannerCurrentParty(game, info) : { id: 0, members: [] };
-    const activeAction = plannerActiveCombatAction(game, recentActions);
-    const isBattleMsg = battleEvent?.type === "new_battle";
-    const battleAction = isBattleMsg
-      ? [battleEvent?.actionHrid, battleEvent?.combatActionHrid, battleEvent?.zoneHrid].find(
-          (v) => typeof v === "string" && PLANNER_COMBAT_ACTION_RE.test(v)
-        )
-      : undefined;
-    const battleMatchesAction = !activeAction || !battleAction || battleAction === activeAction.actionHrid;
-    const battleUnits = isBattleMsg && battleMatchesAction ? plannerExtractBattleUnits(battleEvent.players) : [];
-    const ownerInBattle =
-      isBattleMsg &&
-      battleMatchesAction &&
-      (!battleUnits.length ||
-        battleUnits.some((u) => (u.characterId && u.characterId === ownerId) || (ownerName && u.name === ownerName)));
-    if (!activeAction && !ownerInBattle) return null;
-
-    const partyStatus = String(info?.party?.status || info?.party?.partyStatus || "").toLowerCase();
-    const partyInCombat = Boolean(
-      party.id > 0 &&
-      (activeAction?.partyId === party.id ||
-        (activeAction &&
-          !activeAction.partyId &&
-          party.actionHrid &&
-          party.actionHrid === activeAction.actionHrid &&
-          (battleUnits.length > 1 || info?.party?.isInCombat === true || partyStatus.includes("combat"))) ||
-        (ownerInBattle &&
-          (battleUnits.length > 1 || info?.party?.isInCombat === true || partyStatus.includes("combat"))))
-    );
-
-    const actionHrid = activeAction?.actionHrid || battleAction || (partyInCombat ? party.actionHrid : "");
-    if (!PLANNER_COMBAT_ACTION_RE.test(actionHrid || "")) return null;
-
-    const difficultyTier =
-      activeAction?.difficultyTier ??
-      (battleMatchesAction ? plannerNormalizeTier(battleEvent?.difficultyTier ?? battleEvent?.tier) : null) ??
-      (partyInCombat ? plannerNormalizeTier(party.difficultyTier) : null) ??
-      0;
-
-    return {
-      roomType: partyInCombat || battleUnits.length > 1 ? "party" : "solo",
-      partyId: partyInCombat ? party.id : activeAction?.partyId || 0,
-      actionHrid,
-      difficultyTier,
-      trigger: ownerInBattle ? "new_battle" : "active_action",
-      battleUnits
-    };
-  }
-
-  function plannerExtractWornEquipmentFromSnapshot(snap) {
-    const eq = {};
-    let twoHand = false;
-    for (const row of Array.isArray(snap?.items) ? snap.items : []) {
-      const loc = String(row?.itemLocationHrid || "");
-      if (!loc.startsWith("/item_locations/") || loc === "/item_locations/inventory" || loc.includes("market"))
-        continue;
-      const rawSlot = loc.slice("/item_locations/".length);
-      const slot = rawSlot === "main_hand" || rawSlot === "two_hand" ? "weapon" : rawSlot;
-      if (!PLANNER_COMBAT_SLOTS.has(slot)) continue;
-      if (!isGameItemHrid(row.itemHrid) || !(Number(row.count) > 0)) continue;
-      if (rawSlot === "two_hand") twoHand = true;
-      eq[slot] = {
-        itemHrid: row.itemHrid,
-        enhancementLevel: Math.max(0, Math.min(20, Math.floor(Number(row.enhancementLevel) || 0)))
-      };
-    }
-    if (twoHand) delete eq.off_hand;
-    return eq;
-  }
-
-  function plannerCanonicalObject(obj) {
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
-    const out = {};
-    for (const key of Object.keys(obj).sort()) out[key] = plannerCanonicalObject(obj[key]);
-    return out;
-  }
-
-  function plannerCombatRoomRecord(game, snap, partyRecord, activeCombat, now = Date.now()) {
-    if (!snap || !activeCombat || !PLANNER_COMBAT_ACTION_RE.test(activeCombat.actionHrid || "")) return null;
-    const env = /test[.-]/.test(String(snap.server || game?.host || "")) ? "test" : "live";
-    const characterId = Number(snap.characterId);
-    if (!Number.isSafeInteger(characterId) || characterId <= 0) return null;
-    const ownerKey = env + ":" + characterId;
-
-    const levels = {};
-    for (const row of Array.isArray(snap.skills) ? snap.skills : []) {
-      const sk = String(row?.id || "")
-        .split("/")
-        .pop();
-      const lv = Math.floor(Number(row?.level));
-      if (PLANNER_COMBAT_SKILLS.has(sk) && Number.isFinite(lv) && lv > 0) levels[sk] = lv;
-    }
-    if (!Object.keys(levels).length) return null;
-
-    const abilityLevels = {};
-    for (const row of Array.isArray(snap.abilities) ? snap.abilities : []) {
-      const lv = Math.floor(Number(row?.level));
-      if (typeof row?.abilityHrid === "string" && row.abilityHrid.startsWith("/abilities/") && lv > 0) {
-        abilityLevels[row.abilityHrid] = lv;
-      }
-    }
-    const houseRooms = {};
-    for (const row of Array.isArray(snap.rooms) ? snap.rooms : []) {
-      const lv = Math.floor(Number(row?.level));
-      if (typeof row?.houseRoomHrid === "string" && row.houseRoomHrid.startsWith("/house_rooms/") && lv >= 0) {
-        houseRooms[row.houseRoomHrid] = lv;
-      }
-    }
-    const guildBuffs = {};
-    for (const row of Array.isArray(snap.shrines) ? snap.shrines : []) {
-      const lv = Math.floor(Number(row?.level));
-      if (typeof row?.guildBuffHrid === "string" && row.guildBuffHrid.endsWith("_combat") && lv >= 0) {
-        guildBuffs[row.guildBuffHrid] = lv;
-      }
-    }
-    const achievements =
-      snap.achievements && typeof snap.achievements === "object"
-        ? Object.fromEntries(
-            Object.entries(snap.achievements).filter(([k, v]) => k.startsWith("/achievements/") && v === true)
-          )
-        : {};
-
-    const equipment = plannerExtractWornEquipmentFromSnapshot(snap);
-    const currentCombat = snap.currentCombat && typeof snap.currentCombat === "object" ? snap.currentCombat : {};
-
-    const membersById = new Map();
-    if (activeCombat.roomType === "party") {
-      const partyMembers =
-        partyRecord?.ownerKey === ownerKey &&
-        (!activeCombat.partyId || partyRecord.id === activeCombat.partyId) &&
-        Array.isArray(partyRecord.members)
-          ? partyRecord.members
-          : [];
-      for (const row of partyMembers) {
-        const cid = Number(row?.characterId);
-        if (!Number.isSafeInteger(cid) || cid <= 0 || cid === characterId) continue;
-        membersById.set(cid, {
-          characterId: cid,
-          name: String(row.name || "")
-            .trim()
-            .slice(0, 64),
-          loadoutId: Number(row.loadoutId) || 0,
-          expectsSelectedLoadout: Number(row.loadoutId) > 0,
-          ...(row.loadoutStatus ? { loadoutStatus: row.loadoutStatus } : {}),
-          observed: {
-            hasProfile: Boolean(row.profile?.player),
-            hasLoadout: Boolean(row.loadout?.preset),
-            inBattle: false
-          },
-          ...(row.profile?.player
-            ? { profile: { observedAt: row.profile.observedAt || now, player: row.profile.player } }
-            : {}),
-          ...(row.loadout?.preset
-            ? {
-                loadout: {
-                  observedAt: row.loadoutViewedAt || row.loadout.observedAt || now,
-                  preset: row.loadout.preset
-                }
-              }
-            : {})
-        });
-      }
-      for (const unit of Array.isArray(activeCombat.battleUnits) ? activeCombat.battleUnits : []) {
-        const cid =
-          Number(unit.characterId) ||
-          [...membersById.values()].find((m) => unit.name && m.name === unit.name)?.characterId ||
-          0;
-        if (!Number.isSafeInteger(cid) || cid <= 0 || cid === characterId) continue;
-        const existing = membersById.get(cid) || {
-          characterId: cid,
-          name: String(unit.name || "")
-            .trim()
-            .slice(0, 64),
-          loadoutId: 0,
-          expectsSelectedLoadout: false,
-          observed: { hasProfile: false, hasLoadout: false, inBattle: true }
-        };
-        existing.name =
-          existing.name ||
-          String(unit.name || "")
-            .trim()
-            .slice(0, 64);
-        existing.observed.inBattle = true;
-        const { characterId: _dropCid, ...safeUnit } = unit;
-        if (Object.keys(safeUnit).length) existing.battleUnit = safeUnit;
-        membersById.set(cid, existing);
-      }
-    }
-    const members = [...membersById.values()].sort((a, b) => a.characterId - b.characterId).slice(0, 4);
-    const roomType =
-      activeCombat.roomType === "party" || members.length > 0 || activeCombat.partyId > 0 ? "party" : "solo";
-
-    const signature = JSON.stringify(
-      plannerCanonicalObject({
-        ownerKey,
-        roomType,
-        actionHrid: activeCombat.actionHrid,
-        difficultyTier: activeCombat.difficultyTier,
-        equipment,
-        currentCombat,
-        levels,
-        members: members.map((m) => ({ characterId: m.characterId, loadoutId: m.loadoutId }))
-      })
-    );
-    const id = "cr_" + mwiSha256Hex(signature).slice(0, 20);
-
-    return {
-      schema: "mwi-combat-room-v1",
-      id,
-      ownerKey,
-      server: snap.server,
-      characterId,
-      characterName: snap.name,
-      roomType,
-      partyId: activeCombat.partyId || 0,
-      actionHrid: activeCombat.actionHrid,
-      difficultyTier: activeCombat.difficultyTier,
-      trigger: activeCombat.trigger,
-      firstSeenAt: now,
-      lastSeenAt: now,
-      battleCount: 1,
-      ...(snap.communityBuffs ? { communityBuffs: snap.communityBuffs } : {}),
-      self: {
-        gameMode: snap.gameMode || "standard",
-        levels,
-        abilityLevels,
-        equipment,
-        currentCombat,
-        houseRooms,
-        guildBuffs,
-        achievements
-      },
-      members
-    };
   }
 
   // Invite history also contains passive roster observations. Only read confirmed profile views.
@@ -9727,6 +10262,14 @@
     readerOptions = { itemKinds, supplyFields };
     return readerOptions;
   }
+  function fetchWithTimeout(url, options, timeoutMs) {
+    if (typeof AbortController !== "function") return pageWindow.fetch(url, options);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    return Promise.resolve(pageWindow.fetch(url, { ...options, signal: controller.signal })).finally(() =>
+      clearTimeout(timer)
+    );
+  }
   globalThis.MwiPlannerViewedFragment = (game, raw, loadout, at) =>
     plannerViewedFragment(game, raw, loadout, at, linkReaderOptions());
   function captureStableLinkGame() {
@@ -9759,8 +10302,9 @@
     }
     const teammates = teammate ? [teammate] : [];
     let party;
-    if ("partyInfo" in game.state) {
-      const current = plannerCurrentParty(game);
+    const partyInfo = plannerPartyInfo(game);
+    if (partyInfo !== undefined) {
+      const current = plannerCurrentParty(game, partyInfo);
       const ownerKey = (game.host.startsWith("test.") ? "test:" : "live:") + game.character.id;
       const members = current.members.map((row) => {
         const member = {
@@ -9790,7 +10334,7 @@
     }
     // The guild reader only returns minimized records belonging to this character.
     try {
-      teammates.push(...(pageWindow.__mwiGuildCreditBridge?.viewedForPlanner?.(game.character.id) || []));
+      teammates.push(...(pageWindow.__mwiGuildCreditBridge?.viewedForPlanner?.(game.character.id, game) || []));
     } catch {
       /* Optional assistant. */
     }
@@ -9799,9 +10343,7 @@
       .catch(() => []);
     if (snapshot.accountProof) {
       try {
-        const proofs = await plannerSiblingProofs(game, (url, options) =>
-          pageWindow.fetch(url, { ...options, signal: AbortSignal.timeout(3000) })
-        );
+        const proofs = await plannerSiblingProofs(game, (url, options) => fetchWithTimeout(url, options, 3000));
         if (Object.keys(proofs).length) snapshot.siblingProofs = proofs;
       } catch {
         /* The current character still has its own proof. */
@@ -9911,9 +10453,14 @@
   network.watch((origin) => {
     plannerUrl = origin + "/";
     for (const link of document.querySelectorAll("a[" + linkAttribute + "]")) {
-      const target = new URL(link.href);
-      if (!["https://layu.love", "https://layu.shapez.ltd"].includes(target.origin)) continue;
-      link.href = origin + target.pathname + target.search + target.hash;
+      try {
+        const target = new URL(link.href);
+        if (!["https://layu.love", "https://layu.shapez.ltd"].includes(target.origin)) continue;
+        const next = origin + target.pathname + target.search + target.hash;
+        if (link.href !== next) link.href = next;
+      } catch {
+        // Ignore malformed hrefs.
+      }
     }
   });
 
@@ -9944,18 +10491,31 @@
       // Fall through to DOM and Clipboard API fallbacks.
     }
     let copied = false;
+    const prevActive = document.activeElement;
     try {
       const ta = document.createElement("textarea");
       ta.value = text;
       ta.setAttribute("readonly", "");
       ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0";
       (document.body || document.documentElement)?.appendChild(ta);
-      ta.focus();
+      try {
+        ta.focus({ preventScroll: true });
+      } catch {
+        ta.focus();
+      }
       ta.select();
       copied = Boolean(document.execCommand?.("copy"));
       ta.remove();
     } catch {
       // Fall through to Clipboard API fallback.
+    } finally {
+      try {
+        if (prevActive && prevActive.isConnected !== false && typeof prevActive.focus === "function") {
+          prevActive.focus({ preventScroll: true });
+        }
+      } catch {
+        // Ignore focus restoration errors.
+      }
     }
     if (!copied) {
       try {
@@ -10004,13 +10564,20 @@
     if (copied && link) {
       link.href = `${plannerUrl}?mwi_entry=${route}&mwi_clip=1#${route}`;
       flashCopiedHint(link);
-      window.setTimeout(() => {
+      window.clearTimeout(Number(link.dataset?.layuClipTimer || 0));
+      const clipTimer = window.setTimeout(() => {
+        if (link.dataset) delete link.dataset.layuClipTimer;
         if (link.href.includes("mwi_clip=1")) {
-          const target = new URL(link.href);
-          target.searchParams.delete("mwi_clip");
-          link.href = target.href;
+          try {
+            const target = new URL(link.href);
+            target.searchParams.delete("mwi_clip");
+            link.href = target.href;
+          } catch {
+            // Ignore malformed hrefs.
+          }
         }
       }, 5000);
+      if (link.dataset) link.dataset.layuClipTimer = String(clipTimer);
     }
     return copied;
   }
@@ -10040,23 +10607,37 @@
         return;
       stop();
       const data = await payload;
-      if (data && !tab.closed)
-        tab.postMessage({ type: "mwi-planner-delivery", id, kind, payload: data }, target.origin);
+      if (data && !tab.closed) {
+        try {
+          tab.postMessage({ type: "mwi-planner-delivery", id, kind, payload: data }, target.origin);
+        } catch {
+          // Ignore closed or unreachable target tab.
+        }
+      }
     }
     const deadline = Date.now() + 60000;
     const timer = window.setInterval(() => {
       if (tab.closed || Date.now() > deadline) return stop();
-      if (target) tab.postMessage({ type: "mwi-planner-offer", id }, target.origin);
+      if (target) {
+        try {
+          tab.postMessage({ type: "mwi-planner-offer", id }, target.origin);
+        } catch {
+          stop();
+        }
+      }
     }, 300);
     window.addEventListener("message", ready);
-    network.resolve().then((origin) => {
-      if (tab.closed) return stop();
-      target = new URL(origin);
-      target.hash = route;
-      if (kind === "bundle") target.searchParams.set("mwi_entry", route);
-      target.searchParams.set("handoff", id);
-      tab.location.replace(target.href);
-    });
+    network
+      .resolve()
+      .then((origin) => {
+        if (tab.closed) return stop();
+        target = new URL(origin);
+        target.hash = route;
+        if (kind === "bundle") target.searchParams.set("mwi_entry", route);
+        target.searchParams.set("handoff", id);
+        tab.location.replace(target.href);
+      })
+      .catch(() => stop());
     return true;
   }
 
@@ -10095,8 +10676,12 @@
         if (network.isFresh()) return;
         event.preventDefault();
         network.resolve().then((origin) => {
-          const target = new URL(link.href);
-          link.href = origin + target.pathname + target.search + target.hash;
+          try {
+            const target = new URL(link.href);
+            link.href = origin + target.pathname + target.search + target.hash;
+          } catch {
+            // Keep existing href if malformed.
+          }
           link.click();
         });
       };
@@ -10127,14 +10712,45 @@
     if (root.hasAttribute(ownerAttribute)) {
       if (!root.hasAttribute("data-layu-planner-sidebar-arrival")) {
         root.setAttribute("data-layu-planner-sidebar-arrival", "");
+        const linkSel = "a[" + linkAttribute + "]";
+        let upgradeQueued = false;
         const upgrade = () => {
-          for (const link of root.querySelectorAll("a[" + linkAttribute + "]")) {
+          upgradeQueued = false;
+          for (const link of root.querySelectorAll(linkSel)) {
             const route = link.getAttribute(linkAttribute);
-            if (["labyrinth", "simulator"].includes(route))
-              link.href = plannerUrl + "?mwi_entry=" + route + "#" + route;
+            if (!["labyrinth", "simulator"].includes(route)) continue;
+            if (link.href.includes("mwi_clip=1")) continue;
+            const next = plannerUrl + "?mwi_entry=" + route + "#" + route;
+            if (link.href !== next) link.href = next;
           }
         };
-        new MutationObserver(upgrade).observe(root, { childList: true, subtree: true });
+        const scheduleUpgrade = () => {
+          if (upgradeQueued) return;
+          upgradeQueued = true;
+          if (typeof window.requestAnimationFrame === "function") {
+            window.requestAnimationFrame(upgrade);
+          } else {
+            Promise.resolve().then(upgrade);
+          }
+        };
+        const hasPlannerLink = (nodes) => {
+          if (!nodes || !nodes.length) return false;
+          for (let i = 0; i < nodes.length; i++) {
+            const node = nodes[i];
+            if (node?.nodeType === 1 && (node.matches?.(linkSel) || node.querySelector?.(linkSel))) {
+              return true;
+            }
+          }
+          return false;
+        };
+        new MutationObserver((records) => {
+          for (let i = 0; i < records.length; i++) {
+            if (hasPlannerLink(records[i].addedNodes) || hasPlannerLink(records[i].removedNodes)) {
+              scheduleUpgrade();
+              return;
+            }
+          }
+        }).observe(root, { childList: true, subtree: true });
         upgrade();
       }
       return;
@@ -10154,8 +10770,11 @@
     });
     const [labyrinth, simulator] = entries;
 
+    let lastLocale = "";
     function localize() {
       const locale = readLocale();
+      if (locale === lastLocale) return;
+      lastLocale = locale;
       const [hint, ...names] = /^zh-(?:tw|hk|mo|hant)(?:-|$)/i.test(locale)
         ? ["在新分頁開啟", "迷宮配裝優化 LAYU", "超級戰鬥模擬器 LAYU"]
         : /^zh(?:-|$)/i.test(locale)
@@ -10167,11 +10786,45 @@
         if (!link.dataset?.layuHintTimer && link.textContent !== name) {
           link.textContent = name;
         }
-        link.setAttribute("aria-label", `${name} (${hint})`);
+        const ariaLabel = `${name} (${hint})`;
+        if (link.getAttribute?.("aria-label") !== ariaLabel) {
+          link.setAttribute("aria-label", ariaLabel);
+        }
       });
     }
 
-    const localeObserver = new MutationObserver(localize);
+    const isOwnEntry = (node) => {
+      const el = node?.nodeType === 1 ? node : node?.parentElement;
+      return Boolean(el && entries.some((entry) => entry === el || entry.contains?.(el)));
+    };
+    const localeObserver = new MutationObserver((records) => {
+      if (records.every((record) => isOwnEntry(record.target))) return;
+      localize();
+    });
+
+    let observingRoot = false;
+    const sidebarObserver = new MutationObserver((records) => {
+      if (!sidebar?.isConnected || records.some((record) => record.target === sidebar)) mount();
+    });
+
+    function watchSidebar() {
+      if (sidebar?.isConnected) {
+        if (observingRoot) {
+          sidebarObserver.disconnect();
+          observingRoot = false;
+        } else {
+          sidebarObserver.disconnect();
+        }
+        sidebarObserver.observe(sidebar, { childList: true });
+        for (let ancestor = sidebar.parentElement; ancestor; ancestor = ancestor.parentElement) {
+          sidebarObserver.observe(ancestor, { childList: true });
+        }
+      } else if (!observingRoot) {
+        sidebarObserver.disconnect();
+        sidebarObserver.observe(root, { childList: true, subtree: true });
+        observingRoot = true;
+      }
+    }
 
     function mount() {
       const nextSidebar = sidebar?.isConnected ? sidebar : document.querySelector(sidebarSelector);
@@ -10179,6 +10832,7 @@
         localeObserver.disconnect();
         if (nextSidebar) localeObserver.observe(nextSidebar, { characterData: true, childList: true, subtree: true });
         sidebar = nextSidebar;
+        watchSidebar();
       }
       if (!sidebar) return;
 
@@ -10198,10 +10852,7 @@
       }
     }
 
-    const sidebarObserver = new MutationObserver((records) => {
-      if (!sidebar?.isConnected || records.some((record) => record.target === sidebar)) mount();
-    });
-    sidebarObserver.observe(root, { childList: true, subtree: true });
+    watchSidebar();
     mount();
   }
 
@@ -10313,12 +10964,21 @@
     rosterCapturePending = true;
     protocolChain = protocolChain.then(async () => {
       if (destroyed || namespace !== targetNamespace) return;
+      const records = [];
       for (const reading of readings) {
         const record = app.guildRosterObserver.observationFor(reading, currentData);
-        if (!record) continue;
-        await repository.recordObservation(targetNamespace, record.player, record.observation);
-        dataDirty = true;
+        if (record) records.push(record);
       }
+      if (!records.length) {
+        succeeded = true;
+        return;
+      }
+      if (typeof repository.recordObservations === "function") {
+        await repository.recordObservations(targetNamespace, records);
+      } else {
+        for (const record of records) await repository.recordObservation(targetNamespace, record.player, record.observation);
+      }
+      dataDirty = true;
       succeeded = true;
     }).catch((error) => console.error("[邀请助手] Failed to observe guild roster", error))
       .finally(async () => {
@@ -10335,6 +10995,8 @@
     for (const region of regions) dirtyRegions.add(region);
     if (dirtyRegions.size) decorationScheduler.request();
   }
+
+  const VISIBILITY_STYLE_PATTERN = /(?:^|;)\s*(?:display|visibility)\s*:/i;
 
   function ownDecorationNode(node) {
     const element = node?.nodeType === 1 ? node : node?.parentElement;
@@ -10359,23 +11021,55 @@
           recognized = true;
         }
       }
-      // A partially replaced header can no longer identify the previous table.
-      if (!recognized) for (const region of ["leaderboard", "social", "roster"]) dirtyRegions.add(region);
+      // A partially replaced header can no longer identify the previous table,
+      // while unrelated tables (market/combat) with intact headers and no
+      // markers do not affect our decorated regions.
+      if (!recognized) {
+        const hasHeader = Boolean(table.tHead?.rows?.[0]?.cells?.length);
+        const insideHeader = Boolean(element.closest?.("thead"));
+        const hasDecorations = Boolean(table.querySelector?.(".mwi-git-guild-marker, .mwi-git-invite-age"));
+        if (!hasHeader || insideHeader || hasDecorations) {
+          for (const region of ["leaderboard", "social", "roster"]) dirtyRegions.add(region);
+        }
+      }
     }
     if (descendants) {
       for (const child of element.querySelectorAll?.(DECORATION_RELEVANT_SELECTOR) || []) markDecorationNode(child, visitedTables);
     }
   }
 
+  function allOwnNodes(added, removed) {
+    const total = (added?.length || 0) + (removed?.length || 0);
+    if (!total) return false;
+    for (let i = 0; i < (added?.length || 0); i += 1) if (!ownDecorationNode(added[i])) return false;
+    for (let i = 0; i < (removed?.length || 0); i += 1) if (!ownDecorationNode(removed[i])) return false;
+    return true;
+  }
+
   function scheduleMutations(mutations) {
     const visitedTables = new Set();
     for (const mutation of mutations) {
-      if (mutation.type === "attributes" && mutation.oldValue === mutation.target.getAttribute(mutation.attributeName)) continue;
-      const changedNodes = [...mutation.addedNodes, ...mutation.removedNodes];
-      if (changedNodes.length && changedNodes.every(ownDecorationNode)) continue;
-      const visibilityChanged = mutation.type === "attributes" && ["hidden", "style", "class", "aria-hidden"].includes(mutation.attributeName);
+      let visibilityChanged = false;
+      if (mutation.type === "attributes") {
+        const nextValue = mutation.target.getAttribute?.(mutation.attributeName);
+        if (mutation.oldValue === nextValue) continue;
+        if (mutation.attributeName === "style") {
+          if (!VISIBILITY_STYLE_PATTERN.test(mutation.oldValue || "") && !VISIBILITY_STYLE_PATTERN.test(nextValue || "")) {
+            continue;
+          }
+          visibilityChanged = true;
+        } else if (mutation.attributeName === "hidden" || mutation.attributeName === "aria-hidden") {
+          visibilityChanged = true;
+        } else if (mutation.attributeName === "class") {
+          visibilityChanged = mutation.target !== root.document.body && mutation.target !== root.document.documentElement;
+        }
+      }
+      const added = mutation.addedNodes;
+      const removed = mutation.removedNodes;
+      if (allOwnNodes(added, removed)) continue;
       markDecorationNode(mutation.target, visitedTables, visibilityChanged);
-      for (const node of changedNodes) markDecorationNode(node, visitedTables, true);
+      for (let i = 0; i < (added?.length || 0); i += 1) markDecorationNode(added[i], visitedTables, true);
+      for (let i = 0; i < (removed?.length || 0); i += 1) markDecorationNode(removed[i], visitedTables, true);
     }
     requestDecorations([]);
   }
@@ -10702,16 +11396,24 @@
       protocolChain = pending.catch((error) => console.error("[邀请助手] Cleanup failed", error));
       return pending;
     },
-    async clear() {
-      if (namespace) await repository.clearNamespace(namespace);
+    clear() {
+      const pending = protocolChain.then(async () => {
+        if (namespace) await repository.clearNamespace(namespace);
+      });
+      protocolChain = pending.catch((error) => console.error("[邀请助手] Failed to clear records", error));
+      return pending;
     },
-    async deletePlayer(key) {
-      if (namespace && key) await repository.deletePlayer(namespace, key);
+    deletePlayer(key) {
+      const pending = protocolChain.then(async () => {
+        if (namespace && key) await repository.deletePlayer(namespace, key);
+      });
+      protocolChain = pending.catch((error) => console.error("[邀请助手] Failed to delete player", error));
+      return pending;
     }
   };
 
   function mount() {
-    if (!root.document.body || panel) return;
+    if (destroyed || !root.document.body || panel) return;
     panel = app.panelShell.createPanel(controller, i18n, { displayPreferences });
     panel.mount();
     panel.setIdentity(identity);
@@ -10732,6 +11434,7 @@
   else root.document.addEventListener("DOMContentLoaded", mount, { once: true });
 
   const expiryTimer = root.setInterval(() => {
+    if (typeof tracker.hasPending === "function" && !tracker.hasPending()) return;
     const actions = tracker.expire();
     if (!actions.length) return;
     protocolChain = protocolChain
@@ -10740,7 +11443,7 @@
   }, 1000);
   const languageTimer = root.setInterval(syncGameLanguage, 1000);
   const relativeTimeTimer = root.setInterval(() => requestDecorations(), 60_000);
-  const resizeHandler = () => requestDecorations();
+  const resizeHandler = () => requestDecorations(["leaderboard"]);
   root.addEventListener("resize", resizeHandler, { passive: true });
   root.visualViewport?.addEventListener?.("resize", resizeHandler, { passive: true });
 
@@ -10752,6 +11455,7 @@
     get namespace() { return namespace; },
     async destroy() {
       destroyed = true;
+      root.document.removeEventListener?.("DOMContentLoaded", mount);
       root.clearInterval(expiryTimer);
       root.clearInterval(languageTimer);
       root.clearInterval(relativeTimeTimer);
@@ -10763,6 +11467,7 @@
       silentQueries?.destroy();
       decorationScheduler.destroy();
       app.tooltip.hide();
+      app.tooltip.destroy?.();
       app.leaderboardDecorations.clear();
       app.chatDecorations.clear();
       app.chatDecorations.clearFilter();
